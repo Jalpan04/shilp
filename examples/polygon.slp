@@ -1,0 +1,9 @@
+# Demonstrates L-shaped polygon room, diagonal wall, curved wall, and dome
+site Plot(14m, 18m)
+
+building Pavilion on Plot:
+    level Ground(height = 3.2m):
+        room Hall(kind = Living, points = [0m, 0m, 6m, 0m, 6m, 3m, 3m, 3m, 3m, 5m, 0m, 5m])
+        wall Diag1(x1 = 3m, y1 = 3m, x2 = 6m, y2 = 5m, thickness = 230mm)
+        wall Curve1(x1 = 0m, y1 = 5m, x2 = 3m, y2 = 5m, bulge = 1.2m, thickness = 230mm)
+    dome CentralDome(x = 3m, y = 2.5m, radius = 2.0m, height = 1.8m)

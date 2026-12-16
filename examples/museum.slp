@@ -1,0 +1,51 @@
+# Cultural Pavilion — Showcasing all Shilp (.slp) features
+fn double(v) = v * 2
+fn area(w, d) = w * d
+
+let bay = 4m + 500mm
+let wing = 3.5m
+let apse_bulge = 1.8m
+
+site MuseumPlot(20m, 22m, front = 3.0m, rear = 2.0m, left = 1.5m, right = 1.5m, north = 0deg)
+grid StructGrid(x = [0m, bay, bay + wing], y = [0m, 4.5m, 9.0m])
+
+building CulturalPavilion on MuseumPlot:
+    level Ground(height = 3.6m):
+        room Atrium(kind = Living, finish = ItalianMarble, points = [0m, 0m, 6m, 0m, 6m, 3m, 4.5m, 3m, 4.5m, 6m, 0m, 6m])
+        room Gallery(kind = Living, finish = WoodenFloor, width = wing, depth = 3.0m, x = 6.0m, y = 0.0m)
+        room Cafe(kind = Kitchen, finish = GraniteTile, width = 4.5m, depth = 3.5m, x = 0.0m, y = 6.0m)
+        room Restroom(kind = Bath, finish = AntiSkidTile, width = wing, depth = 3.5m, right_of = Cafe)
+
+        wall CurvedApse(x1 = 0m, y1 = 6m, x2 = 4.5m, y2 = 6m, bulge = apse_bulge, thickness = 230mm)
+        wall DiagFeature(x1 = 4.5m, y1 = 3.0m, x2 = 6.0m, y2 = 6.0m, thickness = 230mm)
+
+        door MainEntry(width = 1200mm, height = 2400mm, material = TeakWood) on Atrium.wall(North)
+        door D1(width = 900mm) between Atrium, Gallery
+        door D2(width = 900mm) between Cafe, Restroom
+
+        window W1(width = 2.0m, height = 1.8m, sill = 600mm) on Atrium.wall(West)
+        window W2(width = 1.8m, height = 1.5m, sill = 900mm) on Gallery.wall(East)
+
+        for cx in [0m, 4.5m, 6.0m, 9.5m]:
+            column Col(width = 350mm, depth = 350mm, material = RCC) at (cx, 0m)
+
+    level First(height = 3.2m) above Ground:
+        room UpperGallery(kind = Bedroom, finish = WoodenFloor, width = 6.0m, depth = 3.0m)
+        room Archive(kind = Bedroom, finish = WoodenFloor, width = wing, depth = 3.0m, right_of = UpperGallery)
+
+        door D3(width = 900mm) between UpperGallery, Archive
+        window W3(width = 2.0m, height = 1.4m, sill = 900mm) on UpperGallery.wall(North)
+        window W4(width = 1.5m, height = 1.4m, sill = 900mm) on Archive.wall(East)
+        void StairWell(width = 1.2m, depth = 3.0m) at (4.6m, 0.0m)
+
+    stair GrandStair(width = 1.1m, riser = 175mm, tread = 260mm, x = 4.65m, y = 0.1m) connects Ground, First
+    railing StairRail(height = 900mm) on GrandStair
+    dome AtriumDome(x = 2.25m, y = 3.0m, radius = 2.1m, height = 2.0m)
+
+rule min_gallery_width(r: room) when r.kind == Bedroom:
+    clause "Minimum Habitable Width"
+    require r.width >= 2.4m
+
+test "pavilion geometry":
+    assert double(bay) == 9m
+    assert area(bay, 2m) == 9m2
