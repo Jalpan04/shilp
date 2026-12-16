@@ -1,0 +1,53 @@
+# Complete ArchiCAD-Baseline Building Example in Shilp (.slp)
+let span_w = 4m + 500mm
+let wing_w = 3.2m
+
+site Plot(14m, 18m, front = 3.0m, rear = 2.0m, left = 1.5m, right = 1.5m, north = 0deg)
+grid MainGrid(x = [0m, span_w, span_w + wing_w], y = [0m, 4.5m, 8.5m])
+
+building Villa on Plot:
+    level Ground(height = 3.2m):
+        room Living(kind = Living, finish = ItalianMarble, width = span_w, depth = 4.5m)
+        room Kitchen(kind = Kitchen, finish = GraniteTile, width = wing_w, depth = 4.5m, right_of = Living)
+        room Bed1(kind = Bedroom, finish = WoodenFloor, width = span_w, depth = 4.0m, below = Living)
+        room Bath1(kind = Bath, finish = AntiSkidTile, width = wing_w, depth = 4.0m, right_of = Bed1)
+
+        door MainEntry(width = 1050mm, height = 2100mm, material = TeakWood) on Living.wall(North)
+        door D1(width = 900mm) between Living, Kitchen
+        door D2(width = 900mm) between Living, Bed1
+        door D3(width = 750mm) between Bed1, Bath1
+
+        window W1(width = 1.8m, height = 1.4m, sill = 900mm) on Living.wall(West)
+        window W2(width = 1.2m, height = 1.2m, sill = 1050mm) on Kitchen.wall(East)
+        window W3(width = 1.5m, height = 1.4m, sill = 900mm) on Bed1.wall(South)
+        curtain_wall CW1(grid_w = 1.1m, grid_h = 2.4m) on Living.wall(West)
+
+        column C1(width = 300mm, depth = 300mm, material = RCC) at (0m, 0m)
+        column C2(width = 300mm, depth = 300mm, material = RCC) at (span_w, 0m)
+        column C3(width = 300mm, depth = 300mm, material = RCC) at (span_w + wing_w, 0m)
+        beam B1(width = 230mm, depth = 450mm, material = RCC) between (0m, 0m), (span_w + wing_w, 0m)
+        slab GroundSlab(thickness = 150mm, material = RCC)
+
+    level First(height = 3.0m) above Ground:
+        room MasterBed(kind = Bedroom, finish = WoodenFloor, width = span_w, depth = 4.5m)
+        room Study(kind = Bedroom, finish = WoodenFloor, width = wing_w, depth = 4.5m, right_of = MasterBed)
+
+        door D4(width = 900mm) between MasterBed, Study
+        window W4(width = 1.8m, height = 1.4m) on MasterBed.wall(North)
+        window W5(width = 1.5m, height = 1.4m) on Study.wall(East)
+
+        slab FirstSlab(thickness = 150mm, material = RCC)
+        void StairCut(width = 1.2m, depth = 3.2m) at (3.3m, 0.2m)
+
+    stair MainStair(width = 1.1m, riser = 175mm, tread = 260mm, x = 3.35m, y = 0.25m) connects Ground, First
+    railing StairRail(height = 900mm) on MainStair
+    roof VillaRoof(slope = 15deg, overhang = 600mm, material = MangaloreTile)
+
+rule habitable_room_width(r: room) when r.kind == Bedroom:
+    clause "Habitable Room Minimum Width"
+    require r.width >= 2.4m
+
+rule natural_ventilation(r: room) when r.kind == Bedroom:
+    clause "Minimum 10% Window-to-Floor Area Ratio"
+    require r.ventilation_ratio >= 0.10
+

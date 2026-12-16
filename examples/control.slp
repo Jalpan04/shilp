@@ -1,0 +1,26 @@
+# Demonstrates fn, for, if/else, enum/match and test blocks
+fn double(a) = a * 2
+fn area(w, d) = w * d
+
+enum Swing:
+    Left
+    Right
+
+let bay = double(2m)
+let swing = Right
+
+site Plot(14m, 18m)
+building Villa on Plot:
+    level Ground(height = 3.2m):
+        room Living(kind = Living, width = bay, depth = 4.5m)
+        for x in [0m, 2m, 4m]:
+            column C(width = 300mm, depth = 300mm, material = RCC) at (x, 0m)
+        if bay >= 4m:
+            slab BigSlab(thickness = 200mm, material = RCC)
+        else:
+            slab SmallSlab(thickness = 150mm, material = RCC)
+
+test "fn and match":
+    assert bay == 4m
+    assert area(bay, 2m) == 8m2
+    assert swing == Right
