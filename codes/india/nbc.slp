@@ -1,0 +1,66 @@
+# National Building Code of India (NBC 2016) Standard Rule Library
+component Door(width: Length = 900mm):
+    requires width >= 750mm
+
+component Window(width: Length = 1200mm):
+    requires width >= 600mm
+
+rule nbc_habitable_area(r: room) when r.kind == Bedroom:
+    clause "NBC 2016 Part 3, Cl. 12.2.1 (Habitable Room >= 9.5 m2)"
+    require r.area >= 9.5m2
+
+rule nbc_habitable_width(r: room) when r.kind == Bedroom:
+    clause "NBC 2016 Part 3, Cl. 12.2.1 (Min Width 2.4 m)"
+    require r.width >= 2.4m
+
+rule nbc_kitchen_area(r: room) when r.kind == Kitchen:
+    clause "NBC 2016 Part 3, Cl. 12.3 (Kitchen >= 5.0 m2)"
+    require r.area >= 5.0m2
+
+rule nbc_bath_area(r: room) when r.kind == Bath:
+    clause "NBC 2016 Part 3, Cl. 12.4 (Bathroom >= 1.8 m2)"
+    require r.area >= 1.8m2
+
+rule nbc_ventilation(r: room) when r.kind == Bedroom:
+    clause "NBC 2016 Part 8, Cl. 4.1 (Window >= 10% Floor Area)"
+    require r.ventilation_ratio >= 0.10
+
+rule nbc_stair_width(s: stair):
+    clause "NBC 2016 Part 4, Cl. 4.4.2.4 (Min Stair Width 1.0 m)"
+    require s.width >= 1.0m
+
+rule nbc_stair_riser(s: stair):
+    clause "NBC 2016 Part 3 (Max Riser 190 mm)"
+    require s.riser <= 190mm
+
+rule nbc_stair_tread(s: stair):
+    clause "NBC 2016 Part 3 (Min Tread 250 mm)"
+    require s.tread >= 250mm
+
+rule nbc_ramp_slope(rp: ramp):
+    clause "NBC 2016 Accessibility (Max Ramp Slope 1:12 = 0.083)"
+    require rp.slope <= 0.084
+
+rule nbc_max_fsi(b: building):
+    clause "NBC / Development Control (Max FSI <= 2.5)"
+    require b.fsi <= 2.5
+
+rule nbc_max_coverage(b: building):
+    clause "NBC / Development Control (Max Ground Coverage <= 60%)"
+    require b.coverage <= 0.60
+
+rule nbc_egress_distance(r: room):
+    clause "NBC 2016 Part 4 (Max Egress Travel Distance <= 22.5 m)"
+    require r.egress_distance <= 22.5m
+
+rule nbc_bath_turning_circle(r: room) when r.kind == Bath:
+    clause "NBC 2016 Accessibility (Wheelchair Turning Circle >= 1.5 m)"
+    warn_if r.turning_circle < 1.5m
+
+rule nbc_stair_headroom(s: stair):
+    clause "NBC 2016 Part 3 (Min Stair Headroom >= 2.1 m)"
+    require s.headroom >= 2.1m
+
+rule ecbs_max_wwr(r: room):
+    clause "ECBC Thermal Envelope (Window-to-Wall Ratio <= 40%)"
+    warn_if r.wwr > 0.40
