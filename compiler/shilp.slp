@@ -1,0 +1,328 @@
+# Self-Hosted Shilp Architectural Compiler (written in .slp)
+# Translated from Rust src/lexer.rs, src/solver.rs, src/eval.rs, src/rules.rs, src/svg.rs, src/export_dxf.rs
+# Compiles natively via shilp1.exe -> cl.exe -> shilp_arch.exe (Zero Rust runtime!)
+
+fn is_digit(ch):
+    return ch >= "0" and ch <= "9"
+
+fn is_alpha(ch):
+    return (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+
+fn lex_slp(src):
+    let tokens = []
+    let n = len(src)
+    let i = 0
+    while i < n:
+        let c = src[i]
+        if c == " " or c == "\t" or c == "\r" or c == "\n":
+            i = i + 1
+        else if c == "#":
+            while i < n and src[i] != "\n":
+                i = i + 1
+        else if c == "\"":
+            i = i + 1
+            let s = ""
+            while i < n and src[i] != "\"":
+                s = s + src[i]
+                i = i + 1
+            i = i + 1
+            push(tokens, ["STR", s])
+        else if is_digit(c):
+            let num_s = ""
+            while i < n and (is_digit(src[i]) or src[i] == "."):
+                num_s = num_s + src[i]
+                i = i + 1
+            let unit = ""
+            while i < n and is_alpha(src[i]):
+                unit = unit + src[i]
+                i = i + 1
+            push(tokens, ["NUM", num_s, unit])
+        else if is_alpha(c):
+            let id = ""
+            while i < n and (is_alpha(src[i]) or is_digit(src[i])):
+                id = id + src[i]
+                i = i + 1
+            push(tokens, ["ID", id])
+        else:
+            push(tokens, ["SYM", c])
+            i = i + 1
+    return tokens
+
+fn to_meters(val, unit):
+    if unit == "mm":
+        return val / 1000
+    if unit == "cm":
+        return val / 100
+    if unit == "ft":
+        return val * 0.3048
+    if unit == "in":
+        return val * 0.0254
+    return val
+
+fn eval_val(tok, vars):
+    if tok[0] == "NUM":
+        return to_meters(num(tok[1]), tok[2])
+    if tok[0] == "ID" and has(vars, tok[1]):
+        return vars[tok[1]]
+    return 0
+
+# Translated from src/solver.rs: Topological Layout Solver (Kahn's algorithm + cycle detection)
+fn solve_rooms(rooms):
+    let by_name = {}
+    let in_deg = {}
+    let deps = {}
+    for r in rooms:
+        let rn = r["name"]
+        by_name[rn] = r
+        in_deg[rn] = 0
+        deps[rn] = []
+
+    for r in rooms:
+        let rel = r["rel"]
+        let tgt = r["target"]
+        if rel != "" and has(by_name, tgt):
+            in_deg[r["name"]] = in_deg[r["name"]] + 1
+            push(deps[tgt], r["name"])
+
+    let queue = []
+    for r in rooms:
+        if in_deg[r["name"]] == 0:
+            push(queue, r["name"])
+
+    let solved = {}
+    let qi = 0
+    while qi < len(queue):
+        let cur = queue[qi]
+        qi = qi + 1
+        let r = by_name[cur]
+        let rx = r["x"]
+        let ry = r["y"]
+        let rel = r["rel"]
+        let tgt = r["target"]
+        if rel != "" and has(solved, tgt):
+            let tr = solved[tgt]
+            if rel == "right_of":
+                rx = tr["x"] + tr["w"]
+                ry = tr["y"]
+            else if rel == "left_of":
+                rx = tr["x"] - r["w"]
+                ry = tr["y"]
+            else if rel == "below":
+                rx = tr["x"]
+                ry = tr["y"] + tr["d"]
+            else if rel == "above":
+                rx = tr["x"]
+                ry = tr["y"] - r["d"]
+        r["x"] = rx
+        r["y"] = ry
+        solved[cur] = r
+        for ch in deps[cur]:
+            in_deg[ch] = in_deg[ch] - 1
+            if in_deg[ch] == 0:
+                push(queue, ch)
+
+    if len(solved) != len(rooms):
+        print("[Stage-1 Error] Circular spatial dependency detected among rooms!")
+        exit(1)
+    return rooms
+
+# Translated from src/rules.rs: Overlap & Habitable Width Checker
+fn check_room_rules(rooms):
+    let violations = 0
+    let n = len(rooms)
+    let i = 0
+    while i < n:
+        let a = rooms[i]
+        if a["kind"] == "Bedroom" and a["w"] < 2.4:
+            print("[Rule Fail] Bedroom", a["name"], "width", a["w"], "< 2.4m (NBC Part 3)")
+            violations = violations + 1
+        let j = i + 1
+        while j < n:
+            let b = rooms[j]
+            if a["lvl"] == b["lvl"]:
+                let ox = a["x"] < b["x"] + b["w"] - 0.01 and a["x"] + a["w"] > b["x"] + 0.01
+                let oy = a["y"] < b["y"] + b["d"] - 0.01 and a["y"] + a["d"] > b["y"] + 0.01
+                if ox and oy:
+                    print("[Rule Fail] Room overlap:", a["name"], "overlaps", b["name"])
+                    violations = violations + 1
+            j = j + 1
+        i = i + 1
+    return violations
+
+# Translated from src/eval.rs: Shared-Wall Deduplication Graph
+fn build_walls(rooms):
+    let walls = []
+    let n = len(rooms)
+    let i = 0
+    while i < n:
+        let r = rooms[i]
+        let edges = []
+        push(edges, ["North", r["x"], r["y"], r["x"] + r["w"], r["y"]])
+        push(edges, ["South", r["x"], r["y"] + r["d"], r["x"] + r["w"], r["y"] + r["d"]])
+        push(edges, ["West",  r["x"], r["y"], r["x"], r["y"] + r["d"]])
+        push(edges, ["East",  r["x"] + r["w"], r["y"], r["x"] + r["w"], r["y"] + r["d"]])
+        for e in edges:
+            let dir = e[0]
+            let shared = false
+            let j = 0
+            while j < n:
+                let o = rooms[j]
+                if o["name"] != r["name"] and o["lvl"] == r["lvl"]:
+                    if dir == "North" and abs(o["y"] + o["d"] - r["y"]) < 0.01 and o["x"] < r["x"] + r["w"] and o["x"] + o["w"] > r["x"]:
+                        shared = true
+                    else if dir == "South" and abs(r["y"] + r["d"] - o["y"]) < 0.01 and o["x"] < r["x"] + r["w"] and o["x"] + o["w"] > r["x"]:
+                        shared = true
+                    else if dir == "West" and abs(o["x"] + o["w"] - r["x"]) < 0.01 and o["y"] < r["y"] + r["d"] and o["y"] + o["d"] > r["y"]:
+                        shared = true
+                    else if dir == "East" and abs(r["x"] + r["w"] - o["x"]) < 0.01 and o["y"] < r["y"] + r["d"] and o["y"] + o["d"] > r["y"]:
+                        shared = true
+                j = j + 1
+            if not (shared and (dir == "South" or dir == "East")):
+                let thick = 0.23
+                if shared:
+                    thick = 0.115
+                push(walls, {"x1": e[1], "y1": e[2], "x2": e[3], "y2": e[4], "t": thick, "h": r["h"], "z": r["z"], "ext": not shared})
+        i = i + 1
+    return walls
+
+fn compile_slp(path):
+    let src = read_file(path)
+    let toks = lex_slp(src)
+    let vars = {}
+    let rooms = []
+    let cur_lvl = "Ground"
+    let cur_z = 0
+    let cur_h = 3.2
+    let i = 0
+    let n = len(toks)
+
+    while i < n:
+        let t = toks[i]
+        if t[0] == "ID" and t[1] == "let" and i + 3 < n:
+            let name = toks[i + 1][1]
+            let val = eval_val(toks[i + 3], vars)
+            if i + 5 < n and toks[i + 4][0] == "SYM" and toks[i + 4][1] == "+":
+                val = val + eval_val(toks[i + 5], vars)
+                i = i + 6
+            else:
+                i = i + 4
+            vars[name] = val
+        else if t[0] == "ID" and t[1] == "level" and i + 1 < n:
+            let lname = toks[i + 1][1]
+            if lname != cur_lvl and len(rooms) > 0:
+                cur_z = cur_z + cur_h
+            cur_lvl = lname
+            i = i + 2
+        else if t[0] == "ID" and t[1] == "room" and i + 2 < n and toks[i + 1][0] == "ID" and toks[i + 2][1] == "(":
+            let rname = toks[i + 1][1]
+            i = i + 2
+            let w = 4
+            let d = 4
+            let rx = 0
+            let ry = 0
+            let rel = ""
+            let target = ""
+            let kind = "Habitable"
+            while i < n and not (toks[i][0] == "SYM" and toks[i][1] == ")"):
+                if toks[i][0] == "ID" and i + 2 < n and toks[i + 1][1] == "=":
+                    let k = toks[i][1]
+                    let vtok = toks[i + 2]
+                    if k == "width":
+                        w = eval_val(vtok, vars)
+                    else if k == "depth":
+                        d = eval_val(vtok, vars)
+                    else if k == "x":
+                        rx = eval_val(vtok, vars)
+                    else if k == "y":
+                        ry = eval_val(vtok, vars)
+                    else if k == "kind":
+                        kind = vtok[1]
+                    else if k == "right_of" or k == "left_of" or k == "below" or k == "above":
+                        rel = k
+                        target = vtok[1]
+                    i = i + 3
+                else:
+                    i = i + 1
+            push(rooms, {"name": rname, "kind": kind, "lvl": cur_lvl, "z": cur_z, "h": cur_h, "x": rx, "y": ry, "w": w, "d": d, "rel": rel, "target": target})
+            i = i + 1
+        else:
+            i = i + 1
+
+    rooms = solve_rooms(rooms)
+    let errs = check_room_rules(rooms)
+    if errs > 0:
+        print("[Stage-1 Shilp] Build blocked:", errs, "rule violation(s)")
+        exit(1)
+
+    let walls = build_walls(rooms)
+
+    # Emit SVG + DXF + OBJ + CSV + BOQ purely from .slp
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"900\" height=\"600\" style=\"background:#f8fafc;font-family:monospace\">"
+    let dxf = "0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+    let obj = "# Self-Hosted Shilp OBJ\n"
+    let csv = "Level,Room,Kind,X,Y,Width,Depth,Area\n"
+    let sc = 45
+    let voff = 1
+    let total_area = 0
+    let wall_vol = 0
+
+    for r in rooms:
+        let area = r["w"] * r["d"]
+        total_area = total_area + area
+        let x = 40 + r["x"] * sc
+        let y = 40 + r["y"] * sc
+        let rw = r["w"] * sc
+        let rd = r["d"] * sc
+        if r["lvl"] == "Ground":
+            svg = svg + "<rect x=\"" + str(x) + "\" y=\"" + str(y) + "\" width=\"" + str(rw) + "\" height=\"" + str(rd) + "\" fill=\"#fff\" stroke=\"#cbd5e1\"/>"
+            svg = svg + "<text x=\"" + str(x + 8) + "\" y=\"" + str(y + 20) + "\" font-size=\"12\">" + r["name"] + " (" + str(area) + " m2)</text>"
+        csv = csv + r["lvl"] + "," + r["name"] + "," + r["kind"] + "," + str(r["x"]) + "," + str(r["y"]) + "," + str(r["w"]) + "," + str(r["d"]) + "," + str(area) + "\n"
+
+    for w in walls:
+        let dx = w["x2"] - w["x1"]
+        let dy = w["y2"] - w["y1"]
+        let wlen = sqrt(dx * dx + dy * dy)
+        wall_vol = wall_vol + wlen * w["t"] * w["h"]
+        dxf = dxf + "0\nLINE\n8\nWALLS\n10\n" + str(w["x1"]) + "\n20\n" + str(w["y1"]) + "\n30\n0\n11\n" + str(w["x2"]) + "\n21\n" + str(w["y2"]) + "\n31\n0\n"
+        if w["z"] == 0:
+            let sw = w["t"] * sc
+            svg = svg + "<line x1=\"" + str(40 + w["x1"] * sc) + "\" y1=\"" + str(40 + w["y1"] * sc) + "\" x2=\"" + str(40 + w["x2"] * sc) + "\" y2=\"" + str(40 + w["y2"] * sc) + "\" stroke=\"#0f172a\" stroke-width=\"" + str(sw) + "\"/>"
+        let z1 = w["z"]
+        let z2 = w["z"] + w["h"]
+        let ht = w["t"] / 2
+        let nx = 0
+        let ny = 0
+        if wlen > 0.001:
+            nx = -dy / wlen * ht
+            ny = dx / wlen * ht
+        obj = obj + "v " + str(w["x1"] - nx) + " " + str(z1) + " " + str(w["y1"] - ny) + "\n"
+        obj = obj + "v " + str(w["x2"] - nx) + " " + str(z1) + " " + str(w["y2"] - ny) + "\n"
+        obj = obj + "v " + str(w["x2"] + nx) + " " + str(z1) + " " + str(w["y2"] + ny) + "\n"
+        obj = obj + "v " + str(w["x1"] + nx) + " " + str(z1) + " " + str(w["y1"] + ny) + "\n"
+        obj = obj + "v " + str(w["x1"] - nx) + " " + str(z2) + " " + str(w["y1"] - ny) + "\n"
+        obj = obj + "v " + str(w["x2"] - nx) + " " + str(z2) + " " + str(w["y2"] - ny) + "\n"
+        obj = obj + "v " + str(w["x2"] + nx) + " " + str(z2) + " " + str(w["y2"] + ny) + "\n"
+        obj = obj + "v " + str(w["x1"] + nx) + " " + str(z2) + " " + str(w["y1"] + ny) + "\n"
+        obj = obj + "f " + str(voff) + " " + str(voff + 1) + " " + str(voff + 5) + " " + str(voff + 4) + "\n"
+        obj = obj + "f " + str(voff + 1) + " " + str(voff + 2) + " " + str(voff + 6) + " " + str(voff + 5) + "\n"
+        obj = obj + "f " + str(voff + 2) + " " + str(voff + 3) + " " + str(voff + 7) + " " + str(voff + 6) + "\n"
+        obj = obj + "f " + str(voff + 3) + " " + str(voff) + " " + str(voff + 4) + " " + str(voff + 7) + "\n"
+        voff = voff + 8
+
+    svg = svg + "</svg>"
+    dxf = dxf + "0\nENDSEC\n0\nEOF\n"
+    let boq = "Item,Qty,Unit,Rate_INR,Amount_INR\nMasonry," + str(wall_vol) + ",m3,6850," + str(wall_vol * 6850) + "\nFlooring," + str(total_area) + ",m2,1450," + str(total_area * 1450) + "\n"
+
+    write_file("out/self_plan.svg", svg)
+    write_file("out/self_plan.dxf", dxf)
+    write_file("out/self_model.obj", obj)
+    write_file("out/self_schedule.csv", csv)
+    write_file("out/self_boq.csv", boq)
+    print("[Self-Hosted Shilp] Rooms:", len(rooms), "| Walls:", len(walls), "| Area:", total_area, "m2 -> out/self_*")
+
+let argv = cli_args()
+if len(argv) < 1:
+    print("Usage: shilp_arch <input.slp>")
+    exit(1)
+
+compile_slp(argv[0])

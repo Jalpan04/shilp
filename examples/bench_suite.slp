@@ -1,0 +1,46 @@
+# Shilp Capability & Performance Benchmark (runs on both Stage-0 VM and Stage-1 Native C99)
+
+fn fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+fn math_bench(iters):
+    let acc = 0
+    let i = 1
+    while i <= iters:
+        acc = acc + sqrt(i) + abs(sin(i)) + abs(cos(i))
+        i = i + 1
+    return round(acc)
+
+fn bfs_chain(nodes):
+    let adj = {}
+    let i = 0
+    while i < nodes:
+        adj[str(i)] = []
+        if i + 1 < nodes:
+            push(adj[str(i)], str(i + 1))
+        if i + 2 < nodes:
+            push(adj[str(i)], str(i + 2))
+        i = i + 1
+    let dist = {}
+    dist["0"] = 0
+    let q = ["0"]
+    let qi = 0
+    while qi < len(q):
+        let u = q[qi]
+        qi = qi + 1
+        let du = dist[u]
+        for v in adj[u]:
+            if not has(dist, v):
+                dist[v] = du + 1
+                push(q, v)
+    return dist[str(nodes - 1)]
+
+let f24 = fib(24)
+let m = math_bench(10000)
+let hops = bfs_chain(200)
+print("[Bench] fib(24) =", f24, "| math(10k) =", m, "| bfs(200) hops =", hops)
+if f24 != 46368 or hops != 100:
+    print("BENCHMARK ASSERTION FAILED")
+    exit(1)
