@@ -1,0 +1,963 @@
+# Stage-1 Self-Hosting Shilp-to-C99 Compiler (written in Shilp .slp)
+# Usage:
+#   Stage 0 (Rust): shilp run compiler/shilp_c.slp compiler/shilp_c.slp out/shilp1.c
+#   Native build  : cl /O2 /I runtime out/shilp1.c /Fe:out/shilp1.exe
+#   Stage 1 (No Rust): out\shilp1.exe compiler/shilp_c.slp out/shilp2.c
+
+fn is_digit(c):
+    return c >= "0" and c <= "9"
+
+fn is_alpha(c):
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
+
+fn lex(src):
+    let toks = []
+    let stack = [0]
+    let n = len(src)
+    let i = 0
+
+    while i < n:
+        let indent = 0
+        while i < n and (src[i] == " " or src[i] == "\t"):
+            indent = indent + 1
+            i = i + 1
+        if i >= n:
+            i = i + 1
+        else if src[i] == "\r" or src[i] == "\n":
+            while i < n and (src[i] == "\r" or src[i] == "\n"):
+                i = i + 1
+        else if src[i] == "#":
+            while i < n and src[i] != "\n":
+                i = i + 1
+        else:
+            let cur = stack[len(stack) - 1]
+            if indent > cur:
+                push(stack, indent)
+                push(toks, ["INDENT", ""])
+            else:
+                while indent < stack[len(stack) - 1]:
+                    let next_stack = []
+                    let k = 0
+                    while k < len(stack) - 1:
+                        push(next_stack, stack[k])
+                        k = k + 1
+                    stack = next_stack
+                    push(toks, ["DEDENT", ""])
+
+            while i < n and src[i] != "\n" and src[i] != "\r":
+                let c = src[i]
+                if c == " " or c == "\t":
+                    i = i + 1
+                else if c == "#":
+                    while i < n and src[i] != "\n":
+                        i = i + 1
+                else if c == "\"":
+                    i = i + 1
+                    let s = ""
+                    while i < n and src[i] != "\"":
+                        if src[i] == "\\" and i + 1 < n:
+                            i = i + 1
+                            let esc = src[i]
+                            if esc == "n":
+                                s = s + "\n"
+                            else if esc == "r":
+                                s = s + "\r"
+                            else if esc == "t":
+                                s = s + "\t"
+                            else if esc == "\"":
+                                s = s + "\""
+                            else if esc == "\\":
+                                s = s + "\\"
+                            else:
+                                s = s + esc
+                        else:
+                            s = s + src[i]
+                        i = i + 1
+                    i = i + 1
+                    push(toks, ["STR", s])
+                else if is_digit(c):
+                    let ns = ""
+                    while i < n and (is_digit(src[i]) or src[i] == "."):
+                        ns = ns + src[i]
+                        i = i + 1
+                    push(toks, ["NUM", ns])
+                else if is_alpha(c):
+                    let id = ""
+                    while i < n and (is_alpha(src[i]) or is_digit(src[i])):
+                        id = id + src[i]
+                        i = i + 1
+                    if id == "let" or id == "fn" or id == "return" or id == "if" or id == "else" or id == "while" or id == "for" or id == "in" or id == "and" or id == "or" or id == "not" or id == "true" or id == "false" or id == "break" or id == "continue" or id == "try" or id == "catch" or id == "struct" or id == "impl" or id == "use" or id == "null":
+                        push(toks, ["KW", id])
+                    else:
+                        push(toks, ["ID", id])
+                else if i + 1 < n and ((c == "=" and src[i + 1] == "=") or (c == "!" and src[i + 1] == "=") or (c == "<" and src[i + 1] == "=") or (c == ">" and src[i + 1] == "=") or (c == "|" and src[i + 1] == ">")):
+                    push(toks, ["OP", c + src[i + 1]])
+                    i = i + 2
+                else:
+                    push(toks, ["OP", c])
+                    i = i + 1
+            push(toks, ["NL", ""])
+            if i < n and src[i] == "\r":
+                i = i + 1
+            if i < n and src[i] == "\n":
+                i = i + 1
+
+    while len(stack) > 1:
+        let next_stack = []
+        let k = 0
+        while k < len(stack) - 1:
+            push(next_stack, stack[k])
+            k = k + 1
+        stack = next_stack
+        push(toks, ["DEDENT", ""])
+    push(toks, ["EOF", ""])
+    return toks
+
+fn peek_k(st):
+    return st["toks"][st["pos"]][0]
+
+fn peek_v(st):
+    return st["toks"][st["pos"]][1]
+
+fn adv(st):
+    let t = st["toks"][st["pos"]]
+    if st["pos"] < len(st["toks"]) - 1:
+        st["pos"] = st["pos"] + 1
+    return t
+
+fn skip_nl(st):
+    while peek_k(st) == "NL":
+        adv(st)
+
+fn c_escape(s):
+    let out = "\""
+    let i = 0
+    let n = len(s)
+    while i < n:
+        let c = s[i]
+        if c == "\"":
+            out = out + "\\\""
+        else if c == "\\":
+            out = out + "\\\\"
+        else if c == "\n":
+            out = out + "\\n"
+        else if c == "\r":
+            out = out + "\\r"
+        else if c == "\t":
+            out = out + "\\t"
+        else:
+            out = out + c
+        i = i + 1
+    return out + "\""
+
+fn next_tmp(st):
+    let id = st["tmp"]
+    st["tmp"] = id + 1
+    return "_t" + str(id)
+
+fn emit_call(name, args):
+    if name == "print":
+        let s = "(printf("
+        let fmt = "\""
+        let i = 0
+        while i < len(args):
+            if i > 0:
+                fmt = fmt + " "
+            fmt = fmt + "%s"
+            i = i + 1
+        fmt = fmt + "\\n\""
+        s = s + fmt
+        for a in args:
+            s = s + ", slp_to_cstr(" + a + ")"
+        return s + "), slp_null())"
+    if name == "len":
+        return "slp_len(" + args[0] + ")"
+    if name == "push":
+        return "slp_push(" + args[0] + ", " + args[1] + ")"
+    if name == "has":
+        return "slp_has(" + args[0] + ", " + args[1] + ")"
+    if name == "keys":
+        return "slp_keys(" + args[0] + ")"
+    if name == "str":
+        return "slp_str_fn(" + args[0] + ")"
+    if name == "num":
+        return "slp_num_fn(" + args[0] + ")"
+    if name == "read_file":
+        return "slp_read_file(" + args[0] + ")"
+    if name == "write_file":
+        return "slp_write_file(" + args[0] + ", " + args[1] + ")"
+    if name == "cli_args":
+        return "slp_cli_args()"
+    if name == "exit":
+        return "slp_exit_fn(" + args[0] + ")"
+    if name == "sqrt":
+        return "slp_sqrt(" + args[0] + ")"
+    if name == "sin":
+        return "slp_sin(" + args[0] + ")"
+    if name == "cos":
+        return "slp_cos(" + args[0] + ")"
+    if name == "abs":
+        return "slp_abs(" + args[0] + ")"
+    if name == "round":
+        return "slp_round(" + args[0] + ")"
+    if name == "min":
+        return "slp_min(" + args[0] + ", " + args[1] + ")"
+    if name == "max":
+        return "slp_max(" + args[0] + ", " + args[1] + ")"
+    if name == "range":
+        return "slp_range(" + args[0] + ")"
+    if name == "pop":
+        return "slp_pop(" + args[0] + ")"
+    if name == "split":
+        return "slp_split_str(" + args[0] + ", " + args[1] + ")"
+    if name == "join":
+        if len(args) == 1:
+            return "slp_join_task(" + args[0] + ")"
+        return "slp_join_str(" + args[0] + ", " + args[1] + ")"
+    if name == "throw":
+        return "slp_throw(" + args[0] + ")"
+    if name == "ptr_alloc":
+        return "slp_ptr_alloc(" + args[0] + ")"
+    if name == "ptr_free":
+        return "slp_ptr_free(" + args[0] + ")"
+    if name == "ptr_read_u8":
+        return "slp_ptr_read_u8(" + args[0] + ", " + args[1] + ")"
+    if name == "ptr_write_u8":
+        return "slp_ptr_write_u8(" + args[0] + ", " + args[1] + ", " + args[2] + ")"
+    if name == "ptr_read_f64":
+        return "slp_ptr_read_f64(" + args[0] + ", " + args[1] + ")"
+    if name == "ptr_write_f64":
+        return "slp_ptr_write_f64(" + args[0] + ", " + args[1] + ", " + args[2] + ")"
+    if name == "chan":
+        return "slp_chan_new()"
+    if name == "chan_send":
+        return "slp_chan_send(" + args[0] + ", " + args[1] + ")"
+    if name == "chan_recv":
+        return "slp_chan_recv(" + args[0] + ")"
+    if name == "mutex":
+        return "slp_mutex_new()"
+    if name == "mutex_lock":
+        return "slp_mutex_lock(" + args[0] + ")"
+    if name == "mutex_unlock":
+        return "slp_mutex_unlock(" + args[0] + ")"
+    if name == "http_get":
+        return "slp_http_get(" + args[0] + ")"
+    if name == "http_post":
+        return "slp_http_post(" + args[0] + ", " + args[1] + ")"
+    if name == "sha256":
+        return "slp_sha256(" + args[0] + ")"
+    if name == "ffi_open":
+        return "slp_ffi_open(" + args[0] + ")"
+    if name == "ffi_call1":
+        return "slp_ffi_call1_num(" + args[0] + ", " + args[1] + ", " + args[2] + ")"
+    if name == "ffi_call2":
+        return "slp_ffi_call2_num(" + args[0] + ", " + args[1] + ", " + args[2] + ", " + args[3] + ")"
+    if name == "win_open":
+        return "slp_win_open(" + args[0] + ", " + args[1] + ", " + args[2] + ")"
+    if name == "win_poll":
+        return "slp_win_poll(" + args[0] + ")"
+    if name == "win_clear":
+        return "slp_win_clear(" + args[0] + ", " + args[1] + ")"
+    if name == "win_rect":
+        return "slp_win_rect(" + args[0] + ", " + args[1] + ", " + args[2] + ", " + args[3] + ", " + args[4] + ", " + args[5] + ")"
+    if name == "win_present":
+        return "slp_win_present(" + args[0] + ")"
+    if name == "gpu_compile":
+        return "slp_gpu_compile(" + args[0] + ", " + args[1] + ")"
+    if name == "gpu_buffer":
+        return "slp_gpu_buffer(" + args[0] + ")"
+    if name == "gpu_dispatch":
+        return "slp_gpu_dispatch(" + args[0] + ", " + args[1] + ", " + args[2] + ", " + args[3] + ", " + args[4] + ")"
+    if name == "gpu_read":
+        return "slp_gpu_read(" + args[0] + ")"
+    if name == "map":
+        return "slp_map_fn(" + args[0] + ", " + args[1] + ")"
+    if name == "filter":
+        return "slp_filter_fn(" + args[0] + ", " + args[1] + ")"
+    if name == "reduce":
+        return "slp_reduce_fn(" + args[0] + ", " + args[1] + ", " + args[2] + ")"
+    if name == "spawn":
+        if len(args) == 1:
+            return "slp_spawn_fn(" + args[0] + ", slp_null())"
+        return "slp_spawn_fn(" + args[0] + ", " + args[1] + ")"
+    return "fn_" + name + "(" + join_list(args, ", ") + ")"
+
+fn join_list(xs, sep):
+    let out = ""
+    let i = 0
+    while i < len(xs):
+        if i > 0:
+            out = out + sep
+        out = out + xs[i]
+        i = i + 1
+    return out
+
+fn gen_expr(st, pre):
+    let l = gen_or(st, pre)
+    while peek_k(st) == "OP" and peek_v(st) == "|>":
+        adv(st)
+        let fname = adv(st)[1]
+        let args = [l]
+        if peek_k(st) == "OP" and peek_v(st) == "(":
+            adv(st)
+            while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
+                push(args, gen_expr(st, pre))
+                if peek_k(st) == "OP" and peek_v(st) == ",":
+                    adv(st)
+            adv(st)
+        l = emit_call(fname, args)
+    return l
+
+fn gen_or(st, pre):
+    let l = gen_and(st, pre)
+    while peek_k(st) == "KW" and peek_v(st) == "or":
+        adv(st)
+        let r = gen_and(st, pre)
+        l = "slp_bool(slp_truthy(" + l + ") || slp_truthy(" + r + "))"
+    return l
+
+fn gen_and(st, pre):
+    let l = gen_cmp(st, pre)
+    while peek_k(st) == "KW" and peek_v(st) == "and":
+        adv(st)
+        let r = gen_cmp(st, pre)
+        l = "slp_bool(slp_truthy(" + l + ") && slp_truthy(" + r + "))"
+    return l
+
+fn gen_cmp(st, pre):
+    let l = gen_add(st, pre)
+    while peek_k(st) == "OP" and (peek_v(st) == "==" or peek_v(st) == "!=" or peek_v(st) == "<" or peek_v(st) == "<=" or peek_v(st) == ">" or peek_v(st) == ">="):
+        let op = adv(st)[1]
+        let r = gen_add(st, pre)
+        if op == "==":
+            l = "slp_eq(" + l + ", " + r + ")"
+        else if op == "!=":
+            l = "slp_ne(" + l + ", " + r + ")"
+        else if op == "<":
+            l = "slp_lt(" + l + ", " + r + ")"
+        else if op == "<=":
+            l = "slp_le(" + l + ", " + r + ")"
+        else if op == ">":
+            l = "slp_gt(" + l + ", " + r + ")"
+        else:
+            l = "slp_ge(" + l + ", " + r + ")"
+    return l
+
+fn gen_add(st, pre):
+    let l = gen_mul(st, pre)
+    while peek_k(st) == "OP" and (peek_v(st) == "+" or peek_v(st) == "-"):
+        let op = adv(st)[1]
+        let r = gen_mul(st, pre)
+        if op == "+":
+            l = "slp_add(" + l + ", " + r + ")"
+        else:
+            l = "slp_sub(" + l + ", " + r + ")"
+    return l
+
+fn gen_mul(st, pre):
+    let l = gen_unary(st, pre)
+    while peek_k(st) == "OP" and (peek_v(st) == "*" or peek_v(st) == "/" or peek_v(st) == "%"):
+        let op = adv(st)[1]
+        let r = gen_unary(st, pre)
+        if op == "*":
+            l = "slp_mul(" + l + ", " + r + ")"
+        else if op == "/":
+            l = "slp_div(" + l + ", " + r + ")"
+        else:
+            l = "slp_mod(" + l + ", " + r + ")"
+    return l
+
+fn gen_unary(st, pre):
+    if peek_k(st) == "KW" and peek_v(st) == "not":
+        adv(st)
+        return "slp_not(" + gen_unary(st, pre) + ")"
+    if peek_k(st) == "OP" and peek_v(st) == "-":
+        adv(st)
+        return "slp_neg(" + gen_unary(st, pre) + ")"
+    return gen_postfix(st, pre)
+
+fn gen_postfix(st, pre):
+    let recv_var = ""
+    if peek_k(st) == "ID":
+        recv_var = peek_v(st)
+    let e = gen_primary(st, pre)
+    while peek_k(st) == "OP" and (peek_v(st) == "[" or peek_v(st) == "."):
+        if peek_v(st) == "[":
+            adv(st)
+            let idx = gen_expr(st, pre)
+            adv(st)
+            e = "slp_get(" + e + ", " + idx + ")"
+            recv_var = ""
+        else:
+            adv(st)
+            let member = adv(st)[1]
+            if peek_k(st) == "OP" and peek_v(st) == "(":
+                adv(st)
+                let margs = [e]
+                while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
+                    push(margs, gen_expr(st, pre))
+                    if peek_k(st) == "OP" and peek_v(st) == ",":
+                        adv(st)
+                adv(st)
+                let vt = st["var_types"]
+                if recv_var != "" and has(vt, recv_var):
+                    let rty = vt[recv_var]
+                    e = "fn_" + rty + "_" + member + "(" + join_list(margs, ", ") + ")"
+                else:
+                    e = "fn_" + member + "(" + join_list(margs, ", ") + ")"
+                recv_var = ""
+            else:
+                e = "slp_get(" + e + ", slp_str(" + c_escape(member) + "))"
+                recv_var = ""
+    return e
+
+fn gen_primary(st, pre):
+    let t = adv(st)
+    let k = t[0]
+    let v = t[1]
+    if k == "NUM":
+        return "slp_num(" + v + ")"
+    if k == "STR":
+        return "slp_str(" + c_escape(v) + ")"
+    if k == "KW" and v == "true":
+        return "slp_bool(1)"
+    if k == "KW" and v == "false":
+        return "slp_bool(0)"
+    if k == "KW" and v == "null":
+        return "slp_null()"
+    if k == "ID":
+        if peek_k(st) == "OP" and peek_v(st) == "(":
+            adv(st)
+            let args = []
+            if v == "spawn" and peek_k(st) == "ID":
+                let tfn = adv(st)[1]
+                push(args, "fn_" + tfn)
+                if peek_k(st) == "OP" and peek_v(st) == ",":
+                    adv(st)
+                    push(args, gen_expr(st, pre))
+                adv(st)
+                return emit_call(v, args)
+            if (v == "map" or v == "filter") and peek_k(st) != "EOF":
+                push(args, gen_expr(st, pre))
+                if peek_k(st) == "OP" and peek_v(st) == ",":
+                    adv(st)
+                let mfn = adv(st)[1]
+                push(args, "fn_" + mfn)
+                adv(st)
+                return emit_call(v, args)
+            if v == "reduce" and peek_k(st) != "EOF":
+                push(args, gen_expr(st, pre))
+                if peek_k(st) == "OP" and peek_v(st) == ",":
+                    adv(st)
+                push(args, gen_expr(st, pre))
+                if peek_k(st) == "OP" and peek_v(st) == ",":
+                    adv(st)
+                let rfn = adv(st)[1]
+                push(args, "fn_" + rfn)
+                adv(st)
+                return emit_call(v, args)
+            while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
+                push(args, gen_expr(st, pre))
+                if peek_k(st) == "OP" and peek_v(st) == ",":
+                    adv(st)
+            adv(st)
+            if has(st["structs"], v):
+                let sfields = st["structs"][v]
+                let stmp = next_tmp(st)
+                push(pre, "SlpVal " + stmp + " = slp_map();")
+                push(pre, "slp_set(" + stmp + ", slp_str(\"_type\"), slp_str(" + c_escape(v) + "));")
+                let fi = 0
+                while fi < len(sfields) and fi < len(args):
+                    push(pre, "slp_set(" + stmp + ", slp_str(" + c_escape(sfields[fi]) + "), " + args[fi] + ");")
+                    fi = fi + 1
+                st["last_ctor"] = v
+                return stmp
+            return emit_call(v, args)
+        return "v_" + v
+    if k == "OP" and v == "[":
+        let tmp = next_tmp(st)
+        push(pre, "SlpVal " + tmp + " = slp_list();")
+        while not (peek_k(st) == "OP" and peek_v(st) == "]") and peek_k(st) != "EOF":
+            let item = gen_expr(st, pre)
+            push(pre, "slp_push(" + tmp + ", " + item + ");")
+            if peek_k(st) == "OP" and peek_v(st) == ",":
+                adv(st)
+        adv(st)
+        return tmp
+    if k == "OP" and v == "{":
+        let tmp = next_tmp(st)
+        push(pre, "SlpVal " + tmp + " = slp_map();")
+        while not (peek_k(st) == "OP" and peek_v(st) == "}") and peek_k(st) != "EOF":
+            let mk = gen_expr(st, pre)
+            adv(st)
+            let mv = gen_expr(st, pre)
+            push(pre, "slp_set(" + tmp + ", " + mk + ", " + mv + ");")
+            if peek_k(st) == "OP" and peek_v(st) == ",":
+                adv(st)
+        adv(st)
+        return tmp
+    if k == "OP" and v == "(":
+        let inner = gen_expr(st, pre)
+        adv(st)
+        return "(" + inner + ")"
+    return "slp_null()"
+
+fn gen_block(st, locals, ind):
+    adv(st)
+    adv(st)
+    skip_nl(st)
+    adv(st)
+    let lines = []
+    while peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
+        gen_stmt(st, locals, lines, ind)
+        skip_nl(st)
+    if peek_k(st) == "DEDENT":
+        adv(st)
+    return lines
+
+fn gen_stmt(st, locals, out, ind):
+    let k = peek_k(st)
+    let v = peek_v(st)
+    if k == "KW" and v == "break":
+        adv(st)
+        push(out, ind + "break;")
+        return
+    if k == "KW" and v == "continue":
+        adv(st)
+        push(out, ind + "continue;")
+        return
+    if k == "KW" and v == "try":
+        adv(st)
+        let jbuf = next_tmp(st)
+        let jprev = next_tmp(st)
+        push(out, ind + "jmp_buf " + jbuf + ";")
+        push(out, ind + "jmp_buf* " + jprev + " = g_slp_try_env;")
+        push(out, ind + "g_slp_try_env = &" + jbuf + ";")
+        push(out, ind + "if (setjmp(" + jbuf + ") == 0) {")
+        let try_b = gen_block(st, locals, ind + "    ")
+        for l in try_b:
+            push(out, l)
+        push(out, ind + "    g_slp_try_env = " + jprev + ";")
+        skip_nl(st)
+        push(out, ind + "} else {")
+        push(out, ind + "    g_slp_try_env = " + jprev + ";")
+        if peek_k(st) == "KW" and peek_v(st) == "catch":
+            adv(st)
+            if peek_k(st) == "ID":
+                let evar = adv(st)[1]
+                locals[evar] = true
+                push(out, ind + "    v_" + evar + " = g_slp_last_err;")
+            let catch_b = gen_block(st, locals, ind + "    ")
+            for l in catch_b:
+                push(out, l)
+        push(out, ind + "}")
+        return
+    if k == "KW" and v == "use":
+        adv(st)
+        let upath = adv(st)[1]
+        let usrc = read_file(upath)
+        let utoks = lex(usrc)
+        let sub_st = {"toks": utoks, "pos": 0, "protos": st["protos"], "fns": st["fns"], "structs": st["structs"], "tmp": st["tmp"]}
+        skip_nl(sub_st)
+        while peek_k(sub_st) != "EOF":
+            gen_stmt(sub_st, locals, out, ind)
+            skip_nl(sub_st)
+        st["tmp"] = sub_st["tmp"]
+        return
+    if k == "OP" and v == "@":
+        adv(st)
+        adv(st)
+        adv(st)
+        let derives = []
+        while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
+            push(derives, adv(st)[1])
+            if peek_k(st) == "OP" and peek_v(st) == ",":
+                adv(st)
+        adv(st)
+        skip_nl(st)
+        let dm = st["derives"]
+        gen_stmt(st, locals, out, ind)
+        let dname = st["last_struct"]
+        dm[dname] = derives
+        let sfields = st["structs"][dname]
+        for dr in derives:
+            if dr == "Show":
+                let ssig = "static SlpVal fn_" + dname + "_show(SlpVal v_self)"
+                push(st["protos"], ssig + ";")
+                push(st["fns"], ssig + " {")
+                let expr_s = "slp_str(" + c_escape(dname + " { ") + ")"
+                let di = 0
+                while di < len(sfields):
+                    let df = sfields[di]
+                    if di > 0:
+                        expr_s = "slp_add(" + expr_s + ", slp_str(\", \"))"
+                    expr_s = "slp_add(" + expr_s + ", slp_str(" + c_escape(df + ": ") + "))"
+                    expr_s = "slp_add(" + expr_s + ", slp_str_fn(slp_get(v_self, slp_str(" + c_escape(df) + "))))"
+                    di = di + 1
+                expr_s = "slp_add(" + expr_s + ", slp_str(\" }\"))"
+                push(st["fns"], "    return " + expr_s + ";")
+                push(st["fns"], "}")
+            if dr == "Eq":
+                let esig = "static SlpVal fn_" + dname + "_eq(SlpVal v_self, SlpVal v_other)"
+                push(st["protos"], esig + ";")
+                push(st["fns"], esig + " {")
+                let ei = 0
+                while ei < len(sfields):
+                    let ef = sfields[ei]
+                    let kq = "slp_str(" + c_escape(ef) + ")"
+                    push(st["fns"], "    if (!slp_truthy(slp_eq(slp_get(v_self, " + kq + "), slp_get(v_other, " + kq + ")))) return slp_bool(0);")
+                    ei = ei + 1
+                push(st["fns"], "    return slp_bool(1);")
+                push(st["fns"], "}")
+            if dr == "Json":
+                let jsig = "static SlpVal fn_" + dname + "_to_json(SlpVal v_self)"
+                push(st["protos"], jsig + ";")
+                push(st["fns"], jsig + " {")
+                let jexpr = "slp_str(\"{\")"
+                let ji = 0
+                while ji < len(sfields):
+                    let jf = sfields[ji]
+                    if ji > 0:
+                        jexpr = "slp_add(" + jexpr + ", slp_str(\",\"))"
+                    jexpr = "slp_add(" + jexpr + ", slp_str(" + c_escape("\"" + jf + "\":") + "))"
+                    jexpr = "slp_add(" + jexpr + ", slp_str_fn(slp_get(v_self, slp_str(" + c_escape(jf) + "))))"
+                    ji = ji + 1
+                jexpr = "slp_add(" + jexpr + ", slp_str(\"}\"))"
+                push(st["fns"], "    return " + jexpr + ";")
+                push(st["fns"], "}")
+        return
+    if k == "KW" and v == "struct":
+        adv(st)
+        let sname = adv(st)[1]
+        let fields = []
+        if peek_k(st) == "OP" and peek_v(st) == "(":
+            adv(st)
+            while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
+                let fnm = adv(st)[1]
+                push(fields, fnm)
+                if peek_k(st) == "OP" and peek_v(st) == ",":
+                    adv(st)
+            adv(st)
+        else:
+            adv(st)
+            adv(st)
+            skip_nl(st)
+            adv(st)
+            while peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
+                let fnm = adv(st)[1]
+                push(fields, fnm)
+                while peek_k(st) != "NL" and peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
+                    adv(st)
+                skip_nl(st)
+            if peek_k(st) == "DEDENT":
+                adv(st)
+        let sm = st["structs"]
+        sm[sname] = fields
+        st["last_struct"] = sname
+        return
+    if k == "KW" and v == "impl":
+        adv(st)
+        let tname = adv(st)[1]
+        adv(st)
+        adv(st)
+        skip_nl(st)
+        adv(st)
+        while peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
+            if peek_k(st) == "KW" and peek_v(st) == "fn":
+                adv(st)
+                let mname = adv(st)[1]
+                adv(st)
+                let params = []
+                let param_set = {}
+                let fn_locals = {}
+                while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
+                    let pn = adv(st)[1]
+                    push(params, pn)
+                    param_set[pn] = true
+                    fn_locals[pn] = true
+                    if peek_k(st) == "OP" and peek_v(st) == ",":
+                        adv(st)
+                adv(st)
+                let sig_args = []
+                for pn in params:
+                    push(sig_args, "SlpVal v_" + pn)
+                let sig = "static SlpVal fn_" + tname + "_" + mname + "(" + join_list(sig_args, ", ") + ")"
+                push(st["protos"], sig + ";")
+                push(st["fns"], sig + " {")
+                let fbody = gen_block(st, fn_locals, "    ")
+                for vn in keys(fn_locals):
+                    if not has(param_set, vn):
+                        push(st["fns"], "    SlpVal v_" + vn + " = slp_null();")
+                for l in fbody:
+                    push(st["fns"], l)
+                push(st["fns"], "    return slp_null();")
+                push(st["fns"], "}")
+            skip_nl(st)
+        if peek_k(st) == "DEDENT":
+            adv(st)
+        return
+    if k == "KW" and v == "let":
+        adv(st)
+        let name = adv(st)[1]
+        if peek_k(st) == "OP" and peek_v(st) == ":":
+            adv(st)
+            adv(st)
+        adv(st)
+        st["last_ctor"] = ""
+        let pre = []
+        let e = gen_expr(st, pre)
+        if st["last_ctor"] != "":
+            let vt = st["var_types"]
+            vt[name] = st["last_ctor"]
+        for p in pre:
+            push(out, ind + p)
+        locals[name] = true
+        push(out, ind + "v_" + name + " = " + e + ";")
+        return
+    if k == "KW" and v == "return":
+        adv(st)
+        if peek_k(st) == "NL" or peek_k(st) == "DEDENT" or peek_k(st) == "EOF":
+            push(out, ind + "return slp_null();")
+        else:
+            let pre = []
+            let e = gen_expr(st, pre)
+            for p in pre:
+                push(out, ind + p)
+            push(out, ind + "return " + e + ";")
+        return
+    if k == "KW" and v == "if":
+        adv(st)
+        let pre = []
+        let cond = gen_expr(st, pre)
+        for p in pre:
+            push(out, ind + p)
+        push(out, ind + "if (slp_truthy(" + cond + ")) {")
+        let tb = gen_block(st, locals, ind + "    ")
+        for l in tb:
+            push(out, l)
+        skip_nl(st)
+        if peek_k(st) == "KW" and peek_v(st) == "else":
+            adv(st)
+            push(out, ind + "} else {")
+            if peek_k(st) == "KW" and peek_v(st) == "if":
+                gen_stmt(st, locals, out, ind + "    ")
+            else:
+                let eb = gen_block(st, locals, ind + "    ")
+                for l in eb:
+                    push(out, l)
+            push(out, ind + "}")
+            return
+        push(out, ind + "}")
+        return
+    if k == "KW" and v == "while":
+        adv(st)
+        let pre = []
+        let cond = gen_expr(st, pre)
+        for p in pre:
+            push(out, ind + p)
+        push(out, ind + "while (slp_truthy(" + cond + ")) {")
+        let wb = gen_block(st, locals, ind + "    ")
+        for l in wb:
+            push(out, l)
+        for p in pre:
+            push(out, ind + "    " + p)
+        push(out, ind + "}")
+        return
+    if k == "KW" and v == "for":
+        adv(st)
+        let var = adv(st)[1]
+        adv(st)
+        let pre = []
+        let iter = gen_expr(st, pre)
+        for p in pre:
+            push(out, ind + p)
+        let tmp_l = next_tmp(st)
+        let tmp_i = next_tmp(st)
+        push(out, ind + "SlpVal " + tmp_l + " = " + iter + ";")
+        push(out, ind + "for (size_t " + tmp_i + " = 0; " + tmp_i + " < " + tmp_l + ".as.list->len; " + tmp_i + "++) {")
+        locals[var] = true
+        push(out, ind + "    v_" + var + " = " + tmp_l + ".as.list->items[" + tmp_i + "];")
+        let fb = gen_block(st, locals, ind + "    ")
+        for l in fb:
+            push(out, l)
+        push(out, ind + "}")
+        return
+    if k == "KW" and v == "fn":
+        adv(st)
+        let fname = adv(st)[1]
+        if peek_k(st) == "OP" and peek_v(st) == "<":
+            adv(st)
+            while not (peek_k(st) == "OP" and peek_v(st) == ">") and peek_k(st) != "EOF":
+                adv(st)
+            if peek_k(st) == "OP" and peek_v(st) == ">":
+                adv(st)
+        adv(st)
+        let params = []
+        let param_set = {}
+        let fn_locals = {}
+        while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
+            let pn = adv(st)[1]
+            if peek_k(st) == "OP" and peek_v(st) == ":":
+                adv(st)
+                adv(st)
+            push(params, pn)
+            param_set[pn] = true
+            fn_locals[pn] = true
+            if peek_k(st) == "OP" and peek_v(st) == ",":
+                adv(st)
+        adv(st)
+        if peek_k(st) == "OP" and peek_v(st) == "-":
+            adv(st)
+            adv(st)
+            adv(st)
+        let req_checks = []
+        let ens_checks = []
+        let reading_meta = true
+        while reading_meta:
+            skip_nl(st)
+            if peek_k(st) == "ID" and (peek_v(st) == "needs" or peek_v(st) == "fails"):
+                adv(st)
+                adv(st)
+                while not (peek_k(st) == "OP" and peek_v(st) == "}") and peek_k(st) != "EOF":
+                    adv(st)
+                if peek_k(st) == "OP" and peek_v(st) == "}":
+                    adv(st)
+            else if peek_k(st) == "ID" and peek_v(st) == "requires":
+                adv(st)
+                if peek_k(st) == "OP" and peek_v(st) == "{":
+                    adv(st)
+                    while not (peek_k(st) == "OP" and peek_v(st) == "}") and peek_k(st) != "EOF":
+                        let rpre = []
+                        let re = gen_expr(st, rpre)
+                        push(req_checks, re)
+                        if peek_k(st) == "OP" and peek_v(st) == ",":
+                            adv(st)
+                    if peek_k(st) == "OP" and peek_v(st) == "}":
+                        adv(st)
+                else:
+                    let rpre = []
+                    push(req_checks, gen_expr(st, rpre))
+            else if peek_k(st) == "ID" and peek_v(st) == "ensures":
+                adv(st)
+                if peek_k(st) == "OP" and peek_v(st) == "{":
+                    adv(st)
+                    while not (peek_k(st) == "OP" and peek_v(st) == "}") and peek_k(st) != "EOF":
+                        let epre = []
+                        let ee = gen_expr(st, epre)
+                        push(ens_checks, ee)
+                        if peek_k(st) == "OP" and peek_v(st) == ",":
+                            adv(st)
+                    if peek_k(st) == "OP" and peek_v(st) == "}":
+                        adv(st)
+                else:
+                    let epre = []
+                    push(ens_checks, gen_expr(st, epre))
+            else:
+                reading_meta = false
+        let sig_args = []
+        let call_args = []
+        for pn in params:
+            push(sig_args, "SlpVal v_" + pn)
+            push(call_args, "v_" + pn)
+        if len(ens_checks) > 0:
+            let bsig = "static SlpVal fn_" + fname + "_body(" + join_list(sig_args, ", ") + ")"
+            let wsig = "static SlpVal fn_" + fname + "(" + join_list(sig_args, ", ") + ")"
+            push(st["protos"], bsig + ";")
+            push(st["protos"], wsig + ";")
+            push(st["fns"], bsig + " {")
+            let fbody = gen_block(st, fn_locals, "    ")
+            for vn in keys(fn_locals):
+                if not has(param_set, vn):
+                    push(st["fns"], "    SlpVal v_" + vn + " = slp_null();")
+            for l in fbody:
+                push(st["fns"], l)
+            push(st["fns"], "    return slp_null();")
+            push(st["fns"], "}")
+            push(st["fns"], wsig + " {")
+            for rc in req_checks:
+                push(st["fns"], "    if (!slp_truthy(" + rc + ")) slp_throw(slp_str(\"Contract violated (requires)\"));")
+            push(st["fns"], "    SlpVal v_result = fn_" + fname + "_body(" + join_list(call_args, ", ") + ");")
+            for ec in ens_checks:
+                push(st["fns"], "    if (!slp_truthy(" + ec + ")) slp_throw(slp_str(\"Contract violated (ensures)\"));")
+            push(st["fns"], "    return v_result;")
+            push(st["fns"], "}")
+            return
+        let sig = "static SlpVal fn_" + fname + "(" + join_list(sig_args, ", ") + ")"
+        push(st["protos"], sig + ";")
+        push(st["fns"], sig + " {")
+        let fbody = gen_block(st, fn_locals, "    ")
+        for vn in keys(fn_locals):
+            if not has(param_set, vn):
+                push(st["fns"], "    SlpVal v_" + vn + " = slp_null();")
+        for rc in req_checks:
+            push(st["fns"], "    if (!slp_truthy(" + rc + ")) slp_throw(slp_str(\"Contract violated (requires)\"));")
+        for l in fbody:
+            push(st["fns"], l)
+        push(st["fns"], "    return slp_null();")
+        push(st["fns"], "}")
+        return
+    if k == "ID" and st["pos"] + 1 < len(st["toks"]) and st["toks"][st["pos"] + 1][1] == "=":
+        let name = adv(st)[1]
+        adv(st)
+        let pre = []
+        let e = gen_expr(st, pre)
+        for p in pre:
+            push(out, ind + p)
+        locals[name] = true
+        push(out, ind + "v_" + name + " = " + e + ";")
+        return
+    if k == "ID" and st["pos"] + 1 < len(st["toks"]) and st["toks"][st["pos"] + 1][1] == "[":
+        let save = st["pos"]
+        let name = adv(st)[1]
+        adv(st)
+        let pre = []
+        let idx = gen_expr(st, pre)
+        if peek_k(st) == "OP" and peek_v(st) == "]" and st["pos"] + 1 < len(st["toks"]) and st["toks"][st["pos"] + 1][1] == "=":
+            adv(st)
+            adv(st)
+            let rhs = gen_expr(st, pre)
+            for p in pre:
+                push(out, ind + p)
+            push(out, ind + "slp_set(v_" + name + ", " + idx + ", " + rhs + ");")
+            return
+        st["pos"] = save
+    let pre = []
+    let e = gen_expr(st, pre)
+    for p in pre:
+        push(out, ind + p)
+    push(out, ind + e + ";")
+
+fn compile_to_c(in_path, out_path):
+    let src = read_file(in_path)
+    let toks = lex(src)
+    let st = {"toks": toks, "pos": 0, "protos": [], "fns": [], "structs": {}, "derives": {}, "var_types": {}, "last_ctor": "", "last_struct": "", "tmp": 0}
+    let main_lines = []
+    let main_locals = {}
+    skip_nl(st)
+    while peek_k(st) != "EOF":
+        gen_stmt(st, main_locals, main_lines, "    ")
+        skip_nl(st)
+
+    let c = "#include \"shilp_rt.h\"\n\n"
+    for p in st["protos"]:
+        c = c + p + "\n"
+    c = c + "\n"
+    for f in st["fns"]:
+        c = c + f + "\n"
+    c = c + "\nint main(int argc, char** argv) {\n"
+    c = c + "    g_slp_argc = argc;\n"
+    c = c + "    g_slp_argv = argv;\n"
+    for vn in keys(main_locals):
+        c = c + "    SlpVal v_" + vn + " = slp_null();\n"
+    for l in main_lines:
+        c = c + l + "\n"
+    c = c + "    return 0;\n}\n"
+    write_file(out_path, c)
+    print("[Shilp-C] Compiled", in_path, "->", out_path)
+
+let argv = cli_args()
+if len(argv) < 2:
+    print("Usage: shilp_c <input.slp> <output.c>")
+    exit(1)
+
+compile_to_c(argv[0], argv[1])
