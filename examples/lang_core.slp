@@ -1,0 +1,36 @@
+# Exercises struct, impl methods, type annotations, lambdas, map/filter/reduce,
+# pipeline |>, negative indexing, try/catch, JSON, binary I/O, OS env, and compile_arch
+struct Pt(x, y)
+
+impl Pt:
+    fn dist(self):
+        return sqrt(self.x * self.x + self.y * self.y)
+
+let p: Pt = Pt(3, 4)
+let dist: Num = p.dist()
+
+let nums = [1, 2, 3, 4, 5]
+let doubled = nums |> map(fn(n) => n * 2) |> filter(fn(n) => n > 4)
+let total = reduce(doubled, 0, fn(acc, n) => acc + n)
+
+let recovered = "ok"
+try:
+    let _x = read_file("nonexistent_file.slp")
+catch err:
+    recovered = "caught"
+
+let obj = json_parse("{\"city\":\"Ahmedabad\",\"floors\":5}")
+let jstr = json_stringify(obj)
+env_set("SHILP_TEST_KEY", "ok42")
+let ev = env_get("SHILP_TEST_KEY")
+
+write_bytes("out/_test.bin", [65, 66, 67])
+let bs = read_bytes("out/_test.bin")
+rm("out/_test.bin")
+
+let arch = compile_arch("examples/house.slp")
+let t0 = now_ms()
+
+print("dist:", dist, "last:", doubled[-1], "total:", total, "json:", obj["city"], "arch:", arch["building"], arch["solids"], "t:", t0)
+if dist != 5 or doubled[-1] != 10 or total != 24 or recovered != "caught" or obj["floors"].as_num() != 5 or ev != "ok42" or len(bs) != 3 or bs[0] != 65 or not arch["ok"]:
+    exit(1)

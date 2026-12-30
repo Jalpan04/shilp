@@ -1,0 +1,835 @@
+#ifndef SHILP_RT_H
+#define SHILP_RT_H
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <setjmp.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winhttp.h>
+#include <bcrypt.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+#endif
+
+typedef enum {
+    SLP_NULL,
+    SLP_NUM,
+    SLP_STR,
+    SLP_BOOL,
+    SLP_LIST,
+    SLP_MAP,
+    SLP_PTR
+} SlpKind;
+
+typedef struct SlpVal SlpVal;
+
+typedef struct {
+    SlpVal* items;
+    size_t len;
+    size_t cap;
+} SlpList;
+
+typedef struct {
+    char** keys;
+    SlpVal* vals;
+    size_t len;
+    size_t cap;
+} SlpMap;
+
+struct SlpVal {
+    SlpKind kind;
+    union {
+        double num;
+        char* str;
+        int boolean;
+        SlpList* list;
+        SlpMap* map;
+        void* ptr;
+    } as;
+};
+
+static jmp_buf* g_slp_try_env = NULL;
+static SlpVal g_slp_last_err;
+
+static SlpVal slp_null(void);
+static SlpVal slp_ptr(void* p) { SlpVal v; v.kind = SLP_PTR; v.as.ptr = p; return v; }
+
+static SlpVal slp_throw(SlpVal err) {
+    g_slp_last_err = err;
+    if (g_slp_try_env) longjmp(*g_slp_try_env, 1);
+    fprintf(stderr, "Uncaught Shilp error: %s\n", err.kind == SLP_STR ? err.as.str : "(error)");
+    exit(1);
+    return slp_null();
+}
+
+static int g_slp_argc = 0;
+static char** g_slp_argv = NULL;
+
+typedef struct SlpArenaBlk {
+    void* ptr;
+    struct SlpArenaBlk* next;
+} SlpArenaBlk;
+static SlpArenaBlk* g_slp_arena = NULL;
+
+static void* slp_alloc(size_t sz) {
+    void* p = calloc(1, sz ? sz : 1);
+    SlpArenaBlk* b = (SlpArenaBlk*)malloc(sizeof(SlpArenaBlk));
+    b->ptr = p;
+    b->next = g_slp_arena;
+    g_slp_arena = b;
+    return p;
+}
+
+static void slp_arena_free_all(void) {
+    while (g_slp_arena) {
+        SlpArenaBlk* n = g_slp_arena->next;
+        free(g_slp_arena->ptr);
+        free(g_slp_arena);
+        g_slp_arena = n;
+    }
+}
+
+static SlpVal slp_null(void) { SlpVal v; v.kind = SLP_NULL; return v; }
+static SlpVal slp_num(double n) { SlpVal v; v.kind = SLP_NUM; v.as.num = n; return v; }
+static SlpVal slp_bool(int b) { SlpVal v; v.kind = SLP_BOOL; v.as.boolean = b ? 1 : 0; return v; }
+
+static SlpVal slp_str(const char* s) {
+    SlpVal v;
+    v.kind = SLP_STR;
+    size_t n = strlen(s);
+    v.as.str = (char*)slp_alloc(n + 1);
+    memcpy(v.as.str, s, n + 1);
+    return v;
+}
+
+static SlpVal slp_list(void) {
+    SlpVal v;
+    v.kind = SLP_LIST;
+    v.as.list = (SlpList*)slp_alloc(sizeof(SlpList));
+    return v;
+}
+
+static SlpVal slp_map(void) {
+    SlpVal v;
+    v.kind = SLP_MAP;
+    v.as.map = (SlpMap*)slp_alloc(sizeof(SlpMap));
+    return v;
+}
+
+static int slp_truthy(SlpVal v) {
+    switch (v.kind) {
+        case SLP_BOOL: return v.as.boolean;
+        case SLP_NUM:  return v.as.num != 0.0;
+        case SLP_STR:  return v.as.str[0] != '\0';
+        case SLP_LIST: return v.as.list->len > 0;
+        case SLP_MAP:  return v.as.map->len > 0;
+        default:       return 0;
+    }
+}
+
+static char* slp_to_cstr(SlpVal v) {
+    char buf[128];
+    if (v.kind == SLP_STR) return v.as.str;
+    if (v.kind == SLP_NUM) {
+        if (fabs(v.as.num - (double)(long long)v.as.num) < 1e-9)
+            snprintf(buf, sizeof(buf), "%lld", (long long)v.as.num);
+        else
+            snprintf(buf, sizeof(buf), "%g", v.as.num);
+        return slp_str(buf).as.str;
+    }
+    if (v.kind == SLP_BOOL) return v.as.boolean ? "true" : "false";
+    if (v.kind == SLP_NULL) return "null";
+    if (v.kind == SLP_LIST) return "<list>";
+    return "<map>";
+}
+
+static SlpVal slp_str_fn(SlpVal v) { return slp_str(slp_to_cstr(v)); }
+
+static SlpVal slp_num_fn(SlpVal v) {
+    if (v.kind == SLP_NUM) return v;
+    if (v.kind == SLP_STR) return slp_num(strtod(v.as.str, NULL));
+    return slp_num(0.0);
+}
+
+static SlpVal slp_add(SlpVal a, SlpVal b) {
+    if (a.kind == SLP_NUM && b.kind == SLP_NUM) return slp_num(a.as.num + b.as.num);
+    const char* sa = slp_to_cstr(a);
+    const char* sb = slp_to_cstr(b);
+    size_t la = strlen(sa), lb = strlen(sb);
+    char* out = (char*)malloc(la + lb + 1);
+    memcpy(out, sa, la);
+    memcpy(out + la, sb, lb + 1);
+    SlpVal v; v.kind = SLP_STR; v.as.str = out; return v;
+}
+
+static SlpVal slp_sub(SlpVal a, SlpVal b) { return slp_num(a.as.num - b.as.num); }
+static SlpVal slp_mul(SlpVal a, SlpVal b) { return slp_num(a.as.num * b.as.num); }
+static SlpVal slp_div(SlpVal a, SlpVal b) { return slp_num(a.as.num / b.as.num); }
+static SlpVal slp_mod(SlpVal a, SlpVal b) { return slp_num((double)((long long)a.as.num % (long long)b.as.num)); }
+static SlpVal slp_neg(SlpVal a) { return slp_num(-a.as.num); }
+static SlpVal slp_not(SlpVal a) { return slp_bool(!slp_truthy(a)); }
+
+static SlpVal slp_eq(SlpVal a, SlpVal b) {
+    if (a.kind != b.kind) return slp_bool(0);
+    if (a.kind == SLP_NUM) return slp_bool(fabs(a.as.num - b.as.num) < 1e-9);
+    if (a.kind == SLP_STR) return slp_bool(strcmp(a.as.str, b.as.str) == 0);
+    if (a.kind == SLP_BOOL) return slp_bool(a.as.boolean == b.as.boolean);
+    return slp_bool(a.kind == SLP_NULL);
+}
+
+static SlpVal slp_ne(SlpVal a, SlpVal b) { return slp_bool(!slp_eq(a, b).as.boolean); }
+
+static int slp_cmp(SlpVal a, SlpVal b) {
+    if (a.kind == SLP_STR && b.kind == SLP_STR) return strcmp(a.as.str, b.as.str);
+    if (a.as.num < b.as.num) return -1;
+    if (a.as.num > b.as.num) return 1;
+    return 0;
+}
+
+static SlpVal slp_lt(SlpVal a, SlpVal b) { return slp_bool(slp_cmp(a, b) < 0); }
+static SlpVal slp_le(SlpVal a, SlpVal b) { return slp_bool(slp_cmp(a, b) <= 0); }
+static SlpVal slp_gt(SlpVal a, SlpVal b) { return slp_bool(slp_cmp(a, b) > 0); }
+static SlpVal slp_ge(SlpVal a, SlpVal b) { return slp_bool(slp_cmp(a, b) >= 0); }
+
+static SlpVal slp_len(SlpVal v) {
+    if (v.kind == SLP_STR) return slp_num((double)strlen(v.as.str));
+    if (v.kind == SLP_LIST) return slp_num((double)v.as.list->len);
+    if (v.kind == SLP_MAP) return slp_num((double)v.as.map->len);
+    return slp_num(0.0);
+}
+
+static SlpVal slp_push(SlpVal l, SlpVal item) {
+    if (l.kind == SLP_LIST) {
+        SlpList* lst = l.as.list;
+        if (lst->len >= lst->cap) {
+            lst->cap = lst->cap ? lst->cap * 2 : 8;
+            lst->items = (SlpVal*)realloc(lst->items, lst->cap * sizeof(SlpVal));
+        }
+        lst->items[lst->len++] = item;
+    }
+    return slp_null();
+}
+
+static SlpVal slp_get(SlpVal obj, SlpVal idx) {
+    if (obj.kind == SLP_LIST && idx.kind == SLP_NUM) {
+        long long n = (long long)idx.as.num;
+        if (n < 0) n += (long long)obj.as.list->len;
+        if (n >= 0 && (size_t)n < obj.as.list->len) return obj.as.list->items[(size_t)n];
+    } else if (obj.kind == SLP_STR && idx.kind == SLP_NUM) {
+        size_t slen = strlen(obj.as.str);
+        long long n = (long long)idx.as.num;
+        if (n < 0) n += (long long)slen;
+        if (n >= 0 && (size_t)n < slen) {
+            char buf[2] = { obj.as.str[(size_t)n], '\0' };
+            return slp_str(buf);
+        }
+    } else if (obj.kind == SLP_MAP && idx.kind == SLP_STR) {
+        SlpMap* m = obj.as.map;
+        for (size_t i = 0; i < m->len; i++) {
+            if (strcmp(m->keys[i], idx.as.str) == 0) return m->vals[i];
+        }
+    }
+    return slp_null();
+}
+
+static void slp_set(SlpVal obj, SlpVal idx, SlpVal val) {
+    if (obj.kind == SLP_LIST && idx.kind == SLP_NUM) {
+        size_t i = (size_t)idx.as.num;
+        if (i < obj.as.list->len) obj.as.list->items[i] = val;
+    } else if (obj.kind == SLP_MAP && idx.kind == SLP_STR) {
+        SlpMap* m = obj.as.map;
+        for (size_t i = 0; i < m->len; i++) {
+            if (strcmp(m->keys[i], idx.as.str) == 0) { m->vals[i] = val; return; }
+        }
+        if (m->len >= m->cap) {
+            m->cap = m->cap ? m->cap * 2 : 8;
+            m->keys = (char**)realloc(m->keys, m->cap * sizeof(char*));
+            m->vals = (SlpVal*)realloc(m->vals, m->cap * sizeof(SlpVal));
+        }
+        m->keys[m->len] = slp_str(idx.as.str).as.str;
+        m->vals[m->len] = val;
+        m->len++;
+    }
+}
+
+static SlpVal slp_has(SlpVal obj, SlpVal key) {
+    if (obj.kind == SLP_MAP && key.kind == SLP_STR) {
+        SlpMap* m = obj.as.map;
+        for (size_t i = 0; i < m->len; i++) {
+            if (strcmp(m->keys[i], key.as.str) == 0) return slp_bool(1);
+        }
+    }
+    return slp_bool(0);
+}
+
+static SlpVal slp_keys(SlpVal obj) {
+    SlpVal l = slp_list();
+    if (obj.kind == SLP_MAP) {
+        SlpMap* m = obj.as.map;
+        for (size_t i = 0; i < m->len; i++) slp_push(l, slp_str(m->keys[i]));
+        SlpList* lst = l.as.list;
+        for (size_t i = 0; i < lst->len; i++) {
+            for (size_t j = i + 1; j < lst->len; j++) {
+                if (strcmp(lst->items[i].as.str, lst->items[j].as.str) > 0) {
+                    SlpVal tmp = lst->items[i];
+                    lst->items[i] = lst->items[j];
+                    lst->items[j] = tmp;
+                }
+            }
+        }
+    }
+    return l;
+}
+
+static SlpVal slp_read_file(SlpVal path) {
+    FILE* f = fopen(slp_to_cstr(path), "rb");
+    if (!f) { fprintf(stderr, "Cannot read '%s'\n", slp_to_cstr(path)); exit(1); }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char* buf = (char*)malloc((size_t)sz + 1);
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    SlpVal v; v.kind = SLP_STR; v.as.str = buf; return v;
+}
+
+static SlpVal slp_write_file(SlpVal path, SlpVal content) {
+    FILE* f = fopen(slp_to_cstr(path), "wb");
+    if (!f) { fprintf(stderr, "Cannot write '%s'\n", slp_to_cstr(path)); exit(1); }
+    const char* s = slp_to_cstr(content);
+    fwrite(s, 1, strlen(s), f);
+    fclose(f);
+    return slp_null();
+}
+
+static SlpVal slp_cli_args(void) {
+    SlpVal l = slp_list();
+    for (int i = 1; i < g_slp_argc; i++) slp_push(l, slp_str(g_slp_argv[i]));
+    return l;
+}
+
+static SlpVal slp_exit_fn(SlpVal code) {
+    slp_arena_free_all();
+    exit(code.kind == SLP_NUM ? (int)code.as.num : 0);
+    return slp_null();
+}
+
+static SlpVal slp_sqrt(SlpVal v) { return slp_num(sqrt(v.as.num)); }
+static SlpVal slp_sin(SlpVal v)  { return slp_num(sin(v.as.num)); }
+static SlpVal slp_cos(SlpVal v)  { return slp_num(cos(v.as.num)); }
+static SlpVal slp_abs(SlpVal v)  { return slp_num(fabs(v.as.num)); }
+static SlpVal slp_round(SlpVal v){ return slp_num(round(v.as.num)); }
+static SlpVal slp_min(SlpVal a, SlpVal b) { return slp_num(a.as.num < b.as.num ? a.as.num : b.as.num); }
+static SlpVal slp_max(SlpVal a, SlpVal b) { return slp_num(a.as.num > b.as.num ? a.as.num : b.as.num); }
+
+/* ---- Raw pointers ---- */
+static SlpVal slp_ptr_alloc(SlpVal n) {
+    size_t sz = n.kind == SLP_NUM && n.as.num > 0 ? (size_t)n.as.num : 1;
+    return slp_ptr(calloc(1, sz));
+}
+static SlpVal slp_ptr_free(SlpVal p) {
+    if (p.kind == SLP_PTR && p.as.ptr) free(p.as.ptr);
+    return slp_null();
+}
+static SlpVal slp_ptr_read_u8(SlpVal p, SlpVal off) {
+    if (p.kind != SLP_PTR || !p.as.ptr) return slp_num(0);
+    return slp_num((double)((unsigned char*)p.as.ptr)[(size_t)off.as.num]);
+}
+static SlpVal slp_ptr_write_u8(SlpVal p, SlpVal off, SlpVal val) {
+    if (p.kind == SLP_PTR && p.as.ptr) {
+        ((unsigned char*)p.as.ptr)[(size_t)off.as.num] = (unsigned char)val.as.num;
+    }
+    return slp_null();
+}
+static SlpVal slp_ptr_read_f64(SlpVal p, SlpVal off) {
+    if (p.kind != SLP_PTR || !p.as.ptr) return slp_num(0);
+    double d = 0.0;
+    memcpy(&d, (unsigned char*)p.as.ptr + (size_t)off.as.num, sizeof(double));
+    return slp_num(d);
+}
+static SlpVal slp_ptr_write_f64(SlpVal p, SlpVal off, SlpVal val) {
+    if (p.kind == SLP_PTR && p.as.ptr) {
+        double d = val.as.num;
+        memcpy((unsigned char*)p.as.ptr + (size_t)off.as.num, &d, sizeof(double));
+    }
+    return slp_null();
+}
+
+/* ---- Extra stdlib helpers ---- */
+static SlpVal slp_range(SlpVal n) {
+    SlpVal l = slp_list();
+    long long end = n.kind == SLP_NUM ? (long long)n.as.num : 0;
+    for (long long i = 0; i < end; i++) slp_push(l, slp_num((double)i));
+    return l;
+}
+
+static SlpVal slp_map_fn(SlpVal l, SlpVal (*f)(SlpVal)) {
+    SlpVal out = slp_list();
+    if (l.kind == SLP_LIST) {
+        for (size_t i = 0; i < l.as.list->len; i++) slp_push(out, f(l.as.list->items[i]));
+    }
+    return out;
+}
+
+static SlpVal slp_filter_fn(SlpVal l, SlpVal (*f)(SlpVal)) {
+    SlpVal out = slp_list();
+    if (l.kind == SLP_LIST) {
+        for (size_t i = 0; i < l.as.list->len; i++) {
+            SlpVal item = l.as.list->items[i];
+            if (slp_truthy(f(item))) slp_push(out, item);
+        }
+    }
+    return out;
+}
+
+static SlpVal slp_reduce_fn(SlpVal l, SlpVal init, SlpVal (*f)(SlpVal, SlpVal)) {
+    SlpVal acc = init;
+    if (l.kind == SLP_LIST) {
+        for (size_t i = 0; i < l.as.list->len; i++) acc = f(acc, l.as.list->items[i]);
+    }
+    return acc;
+}
+
+static SlpVal slp_pop(SlpVal l) {
+    if (l.kind == SLP_LIST && l.as.list->len > 0) {
+        l.as.list->len--;
+        return l.as.list->items[l.as.list->len];
+    }
+    return slp_null();
+}
+
+static SlpVal slp_join_str(SlpVal l, SlpVal sep) {
+    if (l.kind != SLP_LIST) return slp_str("");
+    const char* s = slp_to_cstr(sep);
+    size_t sl = strlen(s), cap = 64, pos = 0;
+    char* buf = (char*)slp_alloc(cap);
+    for (size_t i = 0; i < l.as.list->len; i++) {
+        const char* p = slp_to_cstr(l.as.list->items[i]);
+        size_t pl = strlen(p);
+        size_t need = pos + pl + (i ? sl : 0) + 1;
+        if (need > cap) {
+            while (cap < need) cap *= 2;
+            char* nb = (char*)slp_alloc(cap);
+            memcpy(nb, buf, pos);
+            buf = nb;
+        }
+        if (i) { memcpy(buf + pos, s, sl); pos += sl; }
+        memcpy(buf + pos, p, pl);
+        pos += pl;
+    }
+    buf[pos] = '\0';
+    SlpVal v; v.kind = SLP_STR; v.as.str = buf; return v;
+}
+
+static SlpVal slp_split_str(SlpVal str, SlpVal delim) {
+    SlpVal l = slp_list();
+    const char* s = slp_to_cstr(str);
+    const char* d = slp_to_cstr(delim);
+    size_t dl = strlen(d);
+    if (dl == 0) { slp_push(l, slp_str(s)); return l; }
+    const char* cur = s;
+    const char* hit;
+    while ((hit = strstr(cur, d)) != NULL) {
+        size_t n = (size_t)(hit - cur);
+        char* part = (char*)slp_alloc(n + 1);
+        memcpy(part, cur, n);
+        part[n] = '\0';
+        SlpVal pv; pv.kind = SLP_STR; pv.as.str = part;
+        slp_push(l, pv);
+        cur = hit + dl;
+    }
+    slp_push(l, slp_str(cur));
+    return l;
+}
+
+#ifdef _WIN32
+/* ---- Win32 Threads / Channels / Mutexes ---- */
+typedef struct {
+    HANDLE thread;
+    SlpVal (*fn)(SlpVal);
+    SlpVal arg;
+    SlpVal result;
+} SlpTask;
+
+static DWORD WINAPI slp_thread_tramp(LPVOID p) {
+    SlpTask* t = (SlpTask*)p;
+    t->result = t->fn(t->arg);
+    return 0;
+}
+
+static SlpVal slp_spawn_fn(SlpVal (*fn)(SlpVal), SlpVal arg) {
+    SlpTask* t = (SlpTask*)calloc(1, sizeof(SlpTask));
+    t->fn = fn;
+    t->arg = arg;
+    t->result = slp_null();
+    t->thread = CreateThread(NULL, 0, slp_thread_tramp, t, 0, NULL);
+    return slp_ptr(t);
+}
+
+static SlpVal slp_join_task(SlpVal task) {
+    if (task.kind != SLP_PTR || !task.as.ptr) return slp_null();
+    SlpTask* t = (SlpTask*)task.as.ptr;
+    if (t->thread) {
+        WaitForSingleObject(t->thread, INFINITE);
+        CloseHandle(t->thread);
+        t->thread = NULL;
+    }
+    SlpVal r = t->result;
+    free(t);
+    return r;
+}
+
+typedef struct SlpChanNode {
+    SlpVal val;
+    struct SlpChanNode* next;
+} SlpChanNode;
+
+typedef struct {
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE cv;
+    SlpChanNode* head;
+    SlpChanNode* tail;
+} SlpChan;
+
+static SlpVal slp_chan_new(void) {
+    SlpChan* c = (SlpChan*)calloc(1, sizeof(SlpChan));
+    InitializeCriticalSection(&c->cs);
+    InitializeConditionVariable(&c->cv);
+    return slp_ptr(c);
+}
+
+static SlpVal slp_chan_send(SlpVal ch, SlpVal v) {
+    if (ch.kind != SLP_PTR || !ch.as.ptr) return slp_null();
+    SlpChan* c = (SlpChan*)ch.as.ptr;
+    SlpChanNode* node = (SlpChanNode*)malloc(sizeof(SlpChanNode));
+    node->val = v;
+    node->next = NULL;
+    EnterCriticalSection(&c->cs);
+    if (c->tail) c->tail->next = node; else c->head = node;
+    c->tail = node;
+    WakeConditionVariable(&c->cv);
+    LeaveCriticalSection(&c->cs);
+    return slp_null();
+}
+
+static SlpVal slp_chan_recv(SlpVal ch) {
+    if (ch.kind != SLP_PTR || !ch.as.ptr) return slp_null();
+    SlpChan* c = (SlpChan*)ch.as.ptr;
+    EnterCriticalSection(&c->cs);
+    while (!c->head) SleepConditionVariableCS(&c->cv, &c->cs, INFINITE);
+    SlpChanNode* node = c->head;
+    c->head = node->next;
+    if (!c->head) c->tail = NULL;
+    LeaveCriticalSection(&c->cs);
+    SlpVal v = node->val;
+    free(node);
+    return v;
+}
+
+static SlpVal slp_mutex_new(void) {
+    CRITICAL_SECTION* cs = (CRITICAL_SECTION*)calloc(1, sizeof(CRITICAL_SECTION));
+    InitializeCriticalSection(cs);
+    return slp_ptr(cs);
+}
+static SlpVal slp_mutex_lock(SlpVal m) {
+    if (m.kind == SLP_PTR && m.as.ptr) EnterCriticalSection((CRITICAL_SECTION*)m.as.ptr);
+    return slp_null();
+}
+static SlpVal slp_mutex_unlock(SlpVal m) {
+    if (m.kind == SLP_PTR && m.as.ptr) LeaveCriticalSection((CRITICAL_SECTION*)m.as.ptr);
+    return slp_null();
+}
+
+/* ---- WinHTTP HTTPS ---- */
+static SlpVal slp_http_req(const char* method, const char* url, const char* body) {
+    int is_https = (strncmp(url, "https://", 8) == 0);
+    const char* rest = is_https ? url + 8 : (strncmp(url, "http://", 7) == 0 ? url + 7 : url);
+    const char* slash = strchr(rest, '/');
+    char host_buf[256] = {0};
+    const char* path = slash ? slash : "/";
+    size_t hlen = slash ? (size_t)(slash - rest) : strlen(rest);
+    if (hlen >= sizeof(host_buf)) hlen = sizeof(host_buf) - 1;
+    memcpy(host_buf, rest, hlen);
+    INTERNET_PORT port = is_https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
+    char* colon = strchr(host_buf, ':');
+    if (colon) { *colon = '\0'; port = (INTERNET_PORT)atoi(colon + 1); }
+
+    wchar_t w_host[256], w_path[1024], w_meth[16];
+    MultiByteToWideChar(CP_UTF8, 0, host_buf, -1, w_host, 256);
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, w_path, 1024);
+    MultiByteToWideChar(CP_UTF8, 0, method, -1, w_meth, 16);
+
+    HINTERNET hs = WinHttpOpen(L"ShilpC/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    if (!hs) return slp_throw(slp_str("WinHttpOpen failed"));
+    HINTERNET hc = WinHttpConnect(hs, w_host, port, 0);
+    if (!hc) { WinHttpCloseHandle(hs); return slp_throw(slp_str("WinHttpConnect failed")); }
+    DWORD flags = is_https ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hr = WinHttpOpenRequest(hc, w_meth, w_path, NULL, NULL, NULL, flags);
+    if (!hr) { WinHttpCloseHandle(hc); WinHttpCloseHandle(hs); return slp_throw(slp_str("WinHttpOpenRequest failed")); }
+    DWORD blen = body ? (DWORD)strlen(body) : 0;
+    BOOL ok = WinHttpSendRequest(hr, WINHTTP_NO_ADDITIONAL_HEADERS, 0, (LPVOID)body, blen, blen, 0)
+           && WinHttpReceiveResponse(hr, NULL);
+    if (!ok) { WinHttpCloseHandle(hr); WinHttpCloseHandle(hc); WinHttpCloseHandle(hs); return slp_throw(slp_str("HTTP request failed")); }
+
+    size_t cap = 4096, len = 0;
+    char* out = (char*)malloc(cap);
+    DWORD avail = 0;
+    while (WinHttpQueryDataAvailable(hr, &avail) && avail > 0) {
+        if (len + avail + 1 > cap) {
+            while (cap < len + avail + 1) cap *= 2;
+            out = (char*)realloc(out, cap);
+        }
+        DWORD read_n = 0;
+        WinHttpReadData(hr, out + len, avail, &read_n);
+        len += read_n;
+    }
+    out[len] = '\0';
+    WinHttpCloseHandle(hr); WinHttpCloseHandle(hc); WinHttpCloseHandle(hs);
+    SlpVal r = slp_str(out);
+    free(out);
+    return r;
+}
+static SlpVal slp_http_get(SlpVal url) { return slp_http_req("GET", slp_to_cstr(url), NULL); }
+static SlpVal slp_http_post(SlpVal url, SlpVal body) { return slp_http_req("POST", slp_to_cstr(url), slp_to_cstr(body)); }
+
+/* ---- BCrypt SHA-256 ---- */
+static SlpVal slp_sha256(SlpVal data) {
+    const char* s = slp_to_cstr(data);
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    unsigned char digest[32] = {0};
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0) {
+        if (BCryptCreateHash(alg, &hash, NULL, 0, NULL, 0, 0) == 0) {
+            BCryptHashData(hash, (PUCHAR)s, (ULONG)strlen(s), 0);
+            BCryptFinishHash(hash, digest, 32, 0);
+            BCryptDestroyHash(hash);
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    char hex[65];
+    static const char* d = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) { hex[i * 2] = d[digest[i] >> 4]; hex[i * 2 + 1] = d[digest[i] & 15]; }
+    hex[64] = '\0';
+    return slp_str(hex);
+}
+
+/* ---- Dynamic DLL FFI ---- */
+static SlpVal slp_ffi_open(SlpVal path) {
+    HMODULE m = LoadLibraryA(slp_to_cstr(path));
+    if (!m) return slp_throw(slp_str("LoadLibraryA failed"));
+    return slp_ptr((void*)m);
+}
+static SlpVal slp_ffi_call1_num(SlpVal lib, SlpVal sym, SlpVal a0) {
+    if (lib.kind != SLP_PTR || !lib.as.ptr) return slp_num(0);
+    typedef double (*fn1)(double);
+    fn1 f = (fn1)GetProcAddress((HMODULE)lib.as.ptr, slp_to_cstr(sym));
+    if (!f) return slp_throw(slp_str("GetProcAddress failed"));
+    return slp_num(f(a0.as.num));
+}
+static SlpVal slp_ffi_call2_num(SlpVal lib, SlpVal sym, SlpVal a0, SlpVal a1) {
+    if (lib.kind != SLP_PTR || !lib.as.ptr) return slp_num(0);
+    typedef double (*fn2)(double, double);
+    fn2 f = (fn2)GetProcAddress((HMODULE)lib.as.ptr, slp_to_cstr(sym));
+    if (!f) return slp_throw(slp_str("GetProcAddress failed"));
+    return slp_num(f(a0.as.num, a1.as.num));
+}
+
+/* ---- Win32 2D Window + StretchDIBits ---- */
+typedef struct {
+    HWND hwnd;
+    int w, h;
+    unsigned int* pixels;
+    int closed;
+} SlpWin;
+
+static LRESULT CALLBACK slp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_CLOSE || msg == WM_DESTROY) {
+        SlpWin* w = (SlpWin*)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
+        if (w) w->closed = 1;
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static unsigned int slp_hex_col(const char* h) {
+    if (*h == '#') h++;
+    return (unsigned int)strtoul(h, NULL, 16);
+}
+
+static SlpVal slp_win_open(SlpVal title, SlpVal w, SlpVal h) {
+    WNDCLASSA wc = {0};
+    wc.lpfnWndProc = slp_wnd_proc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "ShilpCWin";
+    RegisterClassA(&wc);
+    int wi = (int)w.as.num, hi = (int)h.as.num;
+    SlpWin* win = (SlpWin*)calloc(1, sizeof(SlpWin));
+    win->w = wi; win->h = hi;
+    win->pixels = (unsigned int*)calloc((size_t)(wi * hi), sizeof(unsigned int));
+    win->hwnd = CreateWindowExA(0, "ShilpCWin", slp_to_cstr(title),
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, wi, hi, NULL, NULL, wc.hInstance, NULL);
+    SetWindowLongPtrA(win->hwnd, GWLP_USERDATA, (LONG_PTR)win);
+    return slp_ptr(win);
+}
+
+static SlpVal slp_win_poll(SlpVal winv) {
+    if (winv.kind != SLP_PTR || !winv.as.ptr) return slp_bool(0);
+    SlpWin* win = (SlpWin*)winv.as.ptr;
+    MSG msg;
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+    return slp_bool(!win->closed);
+}
+
+static SlpVal slp_win_clear(SlpVal winv, SlpVal hex) {
+    SlpWin* win = (SlpWin*)winv.as.ptr;
+    unsigned int c = slp_hex_col(slp_to_cstr(hex));
+    for (int i = 0; i < win->w * win->h; i++) win->pixels[i] = c;
+    return slp_null();
+}
+
+static SlpVal slp_win_rect(SlpVal winv, SlpVal xv, SlpVal yv, SlpVal wv, SlpVal hv, SlpVal hex) {
+    SlpWin* win = (SlpWin*)winv.as.ptr;
+    unsigned int c = slp_hex_col(slp_to_cstr(hex));
+    int x0 = (int)xv.as.num, y0 = (int)yv.as.num;
+    int x1 = x0 + (int)wv.as.num, y1 = y0 + (int)hv.as.num;
+    for (int y = y0; y < y1; y++) {
+        if (y < 0 || y >= win->h) continue;
+        for (int x = x0; x < x1; x++) {
+            if (x < 0 || x >= win->w) continue;
+            win->pixels[y * win->w + x] = c;
+        }
+    }
+    return slp_null();
+}
+
+static SlpVal slp_win_present(SlpVal winv) {
+    SlpWin* win = (SlpWin*)winv.as.ptr;
+    HDC hdc = GetDC(win->hwnd);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = win->w;
+    bi.bmiHeader.biHeight = -win->h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    StretchDIBits(hdc, 0, 0, win->w, win->h, 0, 0, win->w, win->h, win->pixels, &bi, DIB_RGB_COLORS, SRCCOPY);
+    ReleaseDC(win->hwnd, hdc);
+    return slp_null();
+}
+
+/* ---- Direct3D 11 DirectCompute (cs_5_0) ---- */
+static ID3D11Device* g_slp_d3d_dev = NULL;
+static ID3D11DeviceContext* g_slp_d3d_ctx = NULL;
+
+static int slp_d3d_init(void) {
+    if (g_slp_d3d_dev) return 1;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, &fl, 1,
+        D3D11_SDK_VERSION, &g_slp_d3d_dev, NULL, &g_slp_d3d_ctx);
+    return SUCCEEDED(hr);
+}
+
+typedef struct {
+    ID3D11Buffer* buf;
+    ID3D11UnorderedAccessView* uav;
+    size_t len;
+} SlpGpuBuf;
+
+static SlpVal slp_gpu_compile(SlpVal hlsl, SlpVal entry) {
+    if (!slp_d3d_init()) return slp_throw(slp_str("D3D11CreateDevice failed"));
+    const char* src = slp_to_cstr(hlsl);
+    const char* ent = slp_to_cstr(entry);
+    ID3DBlob* blob = NULL;
+    ID3DBlob* err = NULL;
+    HRESULT hr = D3DCompile(src, strlen(src), NULL, NULL, NULL, ent, "cs_5_0", 0, 0, &blob, &err);
+    if (FAILED(hr)) {
+        if (err) err->lpVtbl->Release(err);
+        return slp_throw(slp_str("D3DCompile failed"));
+    }
+    ID3D11ComputeShader* cs = NULL;
+    hr = g_slp_d3d_dev->lpVtbl->CreateComputeShader(g_slp_d3d_dev,
+        blob->lpVtbl->GetBufferPointer(blob), blob->lpVtbl->GetBufferSize(blob), NULL, &cs);
+    blob->lpVtbl->Release(blob);
+    if (FAILED(hr)) return slp_throw(slp_str("CreateComputeShader failed"));
+    return slp_ptr(cs);
+}
+
+static SlpVal slp_gpu_buffer(SlpVal init_v) {
+    if (!slp_d3d_init()) return slp_throw(slp_str("D3D11CreateDevice failed"));
+    size_t len = init_v.kind == SLP_LIST ? init_v.as.list->len : (size_t)init_v.as.num;
+    float* data = (float*)calloc(len ? len : 1, sizeof(float));
+    if (init_v.kind == SLP_LIST) {
+        for (size_t i = 0; i < len; i++) data[i] = (float)init_v.as.list->items[i].as.num;
+    }
+    D3D11_BUFFER_DESC desc = {0};
+    desc.ByteWidth = (UINT)(len * sizeof(float));
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    desc.StructureByteStride = sizeof(float);
+    D3D11_SUBRESOURCE_DATA sd = {0};
+    sd.pSysMem = data;
+    SlpGpuBuf* gb = (SlpGpuBuf*)calloc(1, sizeof(SlpGpuBuf));
+    gb->len = len;
+    HRESULT hr = g_slp_d3d_dev->lpVtbl->CreateBuffer(g_slp_d3d_dev, &desc, init_v.kind == SLP_LIST ? &sd : NULL, &gb->buf);
+    free(data);
+    if (FAILED(hr)) { free(gb); return slp_throw(slp_str("CreateBuffer failed")); }
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {0};
+    ud.Format = DXGI_FORMAT_UNKNOWN;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = (UINT)len;
+    hr = g_slp_d3d_dev->lpVtbl->CreateUnorderedAccessView(g_slp_d3d_dev, (ID3D11Resource*)gb->buf, &ud, &gb->uav);
+    if (FAILED(hr)) return slp_throw(slp_str("CreateUAV failed"));
+    return slp_ptr(gb);
+}
+
+static SlpVal slp_gpu_dispatch(SlpVal shv, SlpVal bufs, SlpVal gxv, SlpVal gyv, SlpVal gzv) {
+    ID3D11ComputeShader* cs = (ID3D11ComputeShader*)shv.as.ptr;
+    UINT n = (UINT)(bufs.kind == SLP_LIST ? bufs.as.list->len : 0);
+    ID3D11UnorderedAccessView* uavs[16] = {0};
+    ID3D11UnorderedAccessView* nulls[16] = {0};
+    if (n > 16) n = 16;
+    for (UINT i = 0; i < n; i++) uavs[i] = ((SlpGpuBuf*)bufs.as.list->items[i].as.ptr)->uav;
+    g_slp_d3d_ctx->lpVtbl->CSSetShader(g_slp_d3d_ctx, cs, NULL, 0);
+    g_slp_d3d_ctx->lpVtbl->CSSetUnorderedAccessViews(g_slp_d3d_ctx, 0, n, uavs, NULL);
+    g_slp_d3d_ctx->lpVtbl->Dispatch(g_slp_d3d_ctx, (UINT)gxv.as.num, (UINT)gyv.as.num, (UINT)gzv.as.num);
+    g_slp_d3d_ctx->lpVtbl->CSSetUnorderedAccessViews(g_slp_d3d_ctx, 0, n, nulls, NULL);
+    return slp_null();
+}
+
+static SlpVal slp_gpu_read(SlpVal bv) {
+    SlpGpuBuf* gb = (SlpGpuBuf*)bv.as.ptr;
+    D3D11_BUFFER_DESC desc = {0};
+    desc.ByteWidth = (UINT)(gb->len * sizeof(float));
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Buffer* stg = NULL;
+    g_slp_d3d_dev->lpVtbl->CreateBuffer(g_slp_d3d_dev, &desc, NULL, &stg);
+    g_slp_d3d_ctx->lpVtbl->CopyResource(g_slp_d3d_ctx, (ID3D11Resource*)stg, (ID3D11Resource*)gb->buf);
+    D3D11_MAPPED_SUBRESOURCE ms = {0};
+    g_slp_d3d_ctx->lpVtbl->Map(g_slp_d3d_ctx, (ID3D11Resource*)stg, 0, D3D11_MAP_READ, 0, &ms);
+    SlpVal out = slp_list();
+    float* p = (float*)ms.pData;
+    for (size_t i = 0; i < gb->len; i++) slp_push(out, slp_num((double)p[i]));
+    g_slp_d3d_ctx->lpVtbl->Unmap(g_slp_d3d_ctx, (ID3D11Resource*)stg, 0);
+    stg->lpVtbl->Release(stg);
+    return out;
+}
+#endif
+
+#endif
