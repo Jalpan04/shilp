@@ -1,0 +1,34 @@
+{
+  "name": "shilp-lang",
+  "displayName": "Shilp (.slp) Architecture Language",
+  "description": "Syntax highlighting and LSP support for Shilp (.slp) architectural & general-purpose code",
+  "version": "0.1.0",
+  "publisher": "shilp",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages"],
+  "activationEvents": ["onLanguage:shilp"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [{
+      "id": "shilp",
+      "aliases": ["Shilp", "slp"],
+      "extensions": [".slp"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{
+      "language": "shilp",
+      "scopeName": "source.slp",
+      "path": "./syntaxes/shilp.tmLanguage.json"
+    }],
+    "configuration": {
+      "title": "Shilp",
+      "properties": {
+        "shilp.lsp.path": {
+          "type": "string",
+          "default": "shilp",
+          "description": "Path to the shilp compiler binary for LSP diagnostics and hover."
+        }
+      }
+    }
+  }
+}

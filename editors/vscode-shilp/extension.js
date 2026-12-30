@@ -1,0 +1,113 @@
+const { spawn } = require("child_process");
+const vscode = require("vscode");
+
+let proc = null;
+let diagCollection = null;
+let pending = new Map();
+let nextId = 1;
+let buf = Buffer.alloc(0);
+
+function send(msg) {
+  if (!proc || !proc.stdin.writable) return;
+  const body = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "ascii");
+  proc.stdin.write(Buffer.concat([header, body]));
+}
+
+function handleData(chunk) {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const sep = buf.indexOf("\r\n\r\n");
+    if (sep === -1) return;
+    const header = buf.slice(0, sep).toString("ascii");
+    const m = /content-length:\s*(\d+)/i.exec(header);
+    if (!m) { buf = buf.slice(sep + 4); continue; }
+    const len = parseInt(m[1], 10);
+    if (buf.length < sep + 4 + len) return;
+    const body = buf.slice(sep + 4, sep + 4 + len).toString("utf8");
+    buf = buf.slice(sep + 4 + len);
+    let msg;
+    try { msg = JSON.parse(body); } catch { continue; }
+    if (msg.id && pending.has(msg.id)) {
+      const resolve = pending.get(msg.id);
+      pending.delete(msg.id);
+      resolve(msg.result);
+    } else if (msg.method === "textDocument/publishDiagnostics" && msg.params) {
+      const uri = vscode.Uri.parse(msg.params.uri);
+      const diags = (msg.params.diagnostics || []).map((d) => {
+        const range = new vscode.Range(
+          d.range.start.line, d.range.start.character,
+          d.range.end.line, d.range.end.character
+        );
+        return new vscode.Diagnostic(range, d.message, vscode.DiagnosticSeverity.Error);
+      });
+      diagCollection.set(uri, diags);
+    }
+  }
+}
+
+function request(method, params) {
+  const id = nextId++;
+  return new Promise((resolve) => {
+    pending.set(id, resolve);
+    send({ jsonrpc: "2.0", id, method, params });
+  });
+}
+
+function activate(context) {
+  const cfg = vscode.workspace.getConfiguration("shilp");
+  const bin = cfg.get("lsp.path", "shilp");
+  diagCollection = vscode.languages.createDiagnosticCollection("shilp");
+  context.subscriptions.push(diagCollection);
+
+  try {
+    proc = spawn(bin, ["lsp"], { stdio: ["pipe", "pipe", "ignore"] });
+    proc.stdout.on("data", handleData);
+    send({ jsonrpc: "2.0", id: nextId++, method: "initialize", params: { capabilities: {} } });
+  } catch {
+    return;
+  }
+
+  context.subscriptions.push(
+    vscode.workspace.onDidOpenTextDocument((doc) => {
+      if (doc.languageId === "shilp") {
+        send({
+          jsonrpc: "2.0",
+          method: "textDocument/didOpen",
+          params: { textDocument: { uri: doc.uri.toString(), languageId: "shilp", version: doc.version, text: doc.getText() } }
+        });
+      }
+    }),
+    vscode.workspace.onDidChangeTextDocument((ev) => {
+      if (ev.document.languageId === "shilp") {
+        send({
+          jsonrpc: "2.0",
+          method: "textDocument/didChange",
+          params: { textDocument: { uri: ev.document.uri.toString(), version: ev.document.version }, contentChanges: [{ text: ev.document.getText() }] }
+        });
+      }
+    }),
+    vscode.languages.registerHoverProvider("shilp", {
+      async provideHover(doc, pos) {
+        const res = await request("textDocument/hover", {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: pos.line, character: pos.character }
+        });
+        if (res && res.contents && res.contents.value) {
+          return new vscode.Hover(new vscode.MarkdownString(res.contents.value));
+        }
+        return null;
+      }
+    })
+  );
+}
+
+function deactivate() {
+  if (proc) {
+    try { send({ jsonrpc: "2.0", id: nextId++, method: "shutdown", params: null }); } catch {}
+    proc.kill();
+    proc = null;
+  }
+}
+
+module.exports = { activate, deactivate };
