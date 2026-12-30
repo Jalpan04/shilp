@@ -1,0 +1,6 @@
+/target
+*.obj
+*.exe
+*.pdb
+/out
+/.shilp_cache
