@@ -291,7 +291,7 @@ fn main() {
                 eprintln!("Cannot read '{}'", file);
                 std::process::exit(1);
             };
-            let formatted: String = src.lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n") + "\n";
+            let formatted = shilp::fmt::format_source(&src);
             fs::write(&file, formatted).expect("Failed to write formatted file");
             println!("Formatted {}", file);
         }

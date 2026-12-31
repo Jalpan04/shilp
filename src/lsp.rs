@@ -2,8 +2,138 @@ use crate::lexer::{lex, offset_to_line_col};
 use crate::typecheck::check_program_diag;
 use crate::vm::Parser;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct ExportedSym {
+    pub name: String,
+    pub sig: String,
+    pub file: String,
+    pub line: u32,
+}
+
+fn uri_to_path(uri: &str) -> String {
+    let raw = uri.strip_prefix("file:///").or_else(|| uri.strip_prefix("file://")).unwrap_or(uri);
+    raw.replace("%20", " ")
+}
+
+fn path_to_uri(p: &str) -> String {
+    let norm = p.replace('\\', "/");
+    if norm.starts_with("file://") { norm } else { format!("file:///{}", norm.trim_start_matches('/')) }
+}
+
+fn parse_use_aliases(text: &str) -> Vec<(String, String, u32)> {
+    let mut out = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("use \"") {
+            if let Some((path, after)) = rest.split_once('"') {
+                if let Some(alias) = after.trim().strip_prefix("as ") {
+                    let a = alias.trim();
+                    if !a.is_empty() {
+                        out.push((path.to_string(), a.to_string(), idx as u32));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_exports(file: &str, visited: &mut HashSet<String>, diags: &mut Vec<Value>, err_line: u32) -> HashMap<String, ExportedSym> {
+    let mut syms = HashMap::new();
+    let norm = file.replace('\\', "/");
+    if !visited.insert(norm.clone()) {
+        diags.push(json!({
+            "range": { "start": { "line": err_line, "character": 0 }, "end": { "line": err_line, "character": 1 } },
+            "severity": 1,
+            "source": "shilp-lsp",
+            "message": format!("Cyclic import involving '{}'", file)
+        }));
+        return syms;
+    }
+    let Ok(src) = fs::read_to_string(file) else {
+        diags.push(json!({
+            "range": { "start": { "line": err_line, "character": 0 }, "end": { "line": err_line, "character": 1 } },
+            "severity": 1,
+            "source": "shilp-lsp",
+            "message": format!("Missing imported module '{}'", file)
+        }));
+        return syms;
+    };
+    let mut in_enum = false;
+    for (idx, line) in src.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
+        if !is_indented {
+            in_enum = false;
+        }
+        if in_enum && is_indented {
+            let vname = t.split('(').next().unwrap_or(t).trim().to_string();
+            if !vname.is_empty() {
+                syms.insert(vname.clone(), ExportedSym { name: vname, sig: t.to_string(), file: file.to_string(), line: idx as u32 });
+            }
+            continue;
+        }
+        for kw in ["fn ", "struct ", "enum ", "trait "] {
+            if let Some(rest) = t.strip_prefix(kw) {
+                let name = rest.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("").to_string();
+                if !name.is_empty() {
+                    syms.insert(name.clone(), ExportedSym { name, sig: t.to_string(), file: file.to_string(), line: idx as u32 });
+                }
+                if kw == "enum " {
+                    in_enum = true;
+                }
+            }
+        }
+    }
+    visited.remove(&norm);
+    syms
+}
+
+fn word_at(text: &str, off: usize) -> String {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() { return String::new(); }
+    let mut s = off.min(bytes.len());
+    while s > 0 {
+        let b = bytes[s - 1];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' { s -= 1; } else { break; }
+    }
+    let mut e = off.min(bytes.len());
+    while e < bytes.len() {
+        let b = bytes[e];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' { e += 1; } else { break; }
+    }
+    String::from_utf8_lossy(&bytes[s..e]).to_string()
+}
+
+pub fn analyze_with_aliases(uri: &str, text: &str) -> (Vec<Value>, HashMap<(usize, usize), String>, HashMap<String, ExportedSym>) {
+    let (mut diags, hovers) = analyze(uri, text);
+    let mut alias_syms: HashMap<String, ExportedSym> = HashMap::new();
+    let doc_path = uri_to_path(uri);
+    let base_dir = Path::new(&doc_path).parent().unwrap_or_else(|| Path::new("."));
+
+    for (imp_path, alias, line_idx) in parse_use_aliases(text) {
+        let resolved = if Path::new(&imp_path).exists() {
+            imp_path.clone()
+        } else {
+            base_dir.join(&imp_path).to_string_lossy().to_string()
+        };
+        let mut visited = HashSet::new();
+        visited.insert(doc_path.replace('\\', "/"));
+        let exports = collect_exports(&resolved, &mut visited, &mut diags, line_idx);
+        for (sym_name, sym) in exports {
+            alias_syms.insert(format!("{alias}.{sym_name}"), sym);
+        }
+    }
+    (diags, hovers, alias_syms)
+}
 
 fn send_msg(out: &mut impl Write, val: &Value) -> io::Result<()> {
     let body = serde_json::to_string(val).unwrap_or_default();
@@ -123,7 +253,7 @@ pub fn run_lsp() {
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = io::BufWriter::new(stdout.lock());
-    let mut docs: HashMap<String, (String, HashMap<(usize, usize), String>)> = HashMap::new();
+    let mut docs: HashMap<String, (String, HashMap<(usize, usize), String>, HashMap<String, ExportedSym>)> = HashMap::new();
 
     while let Ok(Some(msg)) = read_msg(&mut reader) {
         let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -140,9 +270,10 @@ pub fn run_lsp() {
                             "result": {
                                 "capabilities": {
                                     "textDocumentSync": 1,
-                                    "hoverProvider": true
+                                    "hoverProvider": true,
+                                    "definitionProvider": true
                                 },
-                                "serverInfo": { "name": "shilp-lsp", "version": "0.1.0" }
+                                "serverInfo": { "name": "shilp-lsp", "version": "0.2.0" }
                             }
                         }),
                     );
@@ -158,8 +289,8 @@ pub fn run_lsp() {
                 if let Some(td) = msg.pointer("/params/textDocument") {
                     let uri = td.get("uri").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let text = td.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let (diags, hovers) = analyze(&uri, &text);
-                    docs.insert(uri.clone(), (text, hovers));
+                    let (diags, hovers, aliases) = analyze_with_aliases(&uri, &text);
+                    docs.insert(uri.clone(), (text, hovers, aliases));
                     let _ = send_msg(
                         &mut writer,
                         &json!({
@@ -177,8 +308,8 @@ pub fn run_lsp() {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let (diags, hovers) = analyze(&uri, &text);
-                docs.insert(uri.clone(), (text, hovers));
+                let (diags, hovers, aliases) = analyze_with_aliases(&uri, &text);
+                docs.insert(uri.clone(), (text, hovers, aliases));
                 let _ = send_msg(
                     &mut writer,
                     &json!({
@@ -188,20 +319,45 @@ pub fn run_lsp() {
                     }),
                 );
             }
+            "textDocument/definition" => {
+                if let Some(id) = id {
+                    let uri = msg.pointer("/params/textDocument/uri").and_then(|v| v.as_str()).unwrap_or("");
+                    let line0 = msg.pointer("/params/position/line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let col0 = msg.pointer("/params/position/character").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let loc = docs.get(uri).and_then(|(text, _, aliases)| {
+                        let off = line_col_to_offset(text, line0, col0);
+                        let word = word_at(text, off);
+                        aliases.get(&word).map(|sym| {
+                            json!({
+                                "uri": path_to_uri(&sym.file),
+                                "range": {
+                                    "start": { "line": sym.line, "character": 0 },
+                                    "end": { "line": sym.line, "character": sym.name.len() }
+                                }
+                            })
+                        })
+                    });
+                    let _ = send_msg(&mut writer, &json!({ "jsonrpc": "2.0", "id": id, "result": loc.unwrap_or(Value::Null) }));
+                }
+            }
             "textDocument/hover" => {
                 if let Some(id) = id {
                     let uri = msg.pointer("/params/textDocument/uri").and_then(|v| v.as_str()).unwrap_or("");
                     let line0 = msg.pointer("/params/position/line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                     let col0 = msg.pointer("/params/position/character").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                    let info = docs.get(uri).and_then(|(text, h)| {
+                    let info = docs.get(uri).and_then(|(text, h, aliases)| {
                         let off = line_col_to_offset(text, line0, col0);
+                        let word = word_at(text, off);
+                        if let Some(sym) = aliases.get(&word) {
+                            return Some(format!("`{}`\n\nDefined in `{}`:{}", sym.sig, sym.file, sym.line + 1));
+                        }
                         h.iter()
                             .filter(|((s, e), _)| off >= *s && off <= *e)
                             .min_by_key(|((s, e), _)| e.saturating_sub(*s))
-                            .map(|(_, v)| v.clone())
+                            .map(|(_, v)| format!("`{}`", v))
                     });
                     let result = match info {
-                        Some(ty) => json!({ "contents": { "kind": "markdown", "value": format!("`{}`", ty) } }),
+                        Some(md) => json!({ "contents": { "kind": "markdown", "value": md } }),
                         None => Value::Null,
                     };
                     let _ = send_msg(&mut writer, &json!({ "jsonrpc": "2.0", "id": id, "result": result }));
