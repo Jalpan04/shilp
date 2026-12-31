@@ -448,6 +448,9 @@ fn gen_primary(st, pre):
     if k == "KW" and v == "null":
         return "slp_null()"
     if k == "ID":
+        if peek_k(st) == "OP" and peek_v(st) == "." and has(st["aliases"], v):
+            adv(st)
+            v = v + "_" + adv(st)[1]
         if peek_k(st) == "OP" and peek_v(st) == "(":
             adv(st)
             let args = []
@@ -633,6 +636,9 @@ fn parse_pat(st):
         adv(st)
         return {"kind": pk, "name": pv, "args": []}
     let pname = adv(st)[1]
+    if peek_k(st) == "OP" and peek_v(st) == "." and has(st["aliases"], pname):
+        adv(st)
+        pname = pname + "_" + adv(st)[1]
     let pargs = []
     if peek_k(st) == "OP" and peek_v(st) == "(":
         adv(st)
@@ -663,7 +669,7 @@ fn gen_pat_check(st, pat, val_expr, binds_out, locals, seen_binds):
             fail_at(st, "Unknown enum variant in match pattern: " + pname)
         if str(len(pargs)) != st["enums"][pname][1]:
             fail_at(st, "Match arm arity mismatch: " + pname + " expects " + st["enums"][pname][1] + " got " + str(len(pargs)))
-        let cond = "slp_truthy(slp_eq(slp_get(" + val_expr + ", slp_str(\"_tag\")), slp_str(" + c_escape(pname) + ")))"
+        let cond = "(" + val_expr + ".kind == SLP_MAP && slp_truthy(slp_eq(slp_get(" + val_expr + ", slp_str(\"_tag\")), slp_str(" + c_escape(pname) + "))))"
         let fi = 0
         while fi < len(pargs):
             let sub_v = "slp_get(slp_get(" + val_expr + ", slp_str(\"_fields\")), slp_num(" + str(fi) + "))"
@@ -673,7 +679,7 @@ fn gen_pat_check(st, pat, val_expr, binds_out, locals, seen_binds):
             fi = fi + 1
         return cond
     if has(st["enums"], pname) and st["enums"][pname][1] == "0":
-        return "slp_truthy(slp_eq(slp_get(" + val_expr + ", slp_str(\"_tag\")), slp_str(" + c_escape(pname) + ")))"
+        return "(" + val_expr + ".kind == SLP_MAP && slp_truthy(slp_eq(slp_get(" + val_expr + ", slp_str(\"_tag\")), slp_str(" + c_escape(pname) + "))))"
     if has(st["enums"], pname):
         fail_at(st, "Match arm arity mismatch: " + pname + " expects " + st["enums"][pname][1] + " got 0")
     if has(seen_binds, pname):
@@ -717,8 +723,13 @@ fn gen_block(st, locals, ind):
 fn gen_stmt(st, locals, out, ind):
     let k = peek_k(st)
     let v = peek_v(st)
+    if k != "EOF" and not (k == "KW" and (v == "fn" or v == "struct" or v == "impl" or v == "enum" or v == "trait" or v == "use")) and not (k == "OP" and v == "@"):
+        let lt = st["toks"][st["pos"]]
+        push(out, "#line " + lt[2] + " " + c_escape(st["file"]))
     if k == "KW" and v == "trait":
         adv(st)
+        if peek_k(st) != "ID":
+            fail_at(st, "Expected trait name")
         let trname = adv(st)[1]
         let supers = st["supertraits"]
         if peek_k(st) == "OP" and peek_v(st) == ":":
@@ -734,7 +745,11 @@ fn gen_stmt(st, locals, out, ind):
         while peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
             if peek_k(st) == "KW" and peek_v(st) == "fn":
                 adv(st)
+                if peek_k(st) != "ID":
+                    fail_at(st, "Expected method name in trait")
                 let rm = adv(st)[1]
+                if peek_k(st) != "OP" or peek_v(st) != "(":
+                    fail_at(st, "Expected '(' in trait method signature")
                 adv(st)
                 let rar = 0
                 while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
@@ -750,6 +765,8 @@ fn gen_stmt(st, locals, out, ind):
                 push(reqs, rm + ":" + str(rar))
                 while peek_k(st) != "NL" and peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
                     adv(st)
+            else:
+                fail_at(st, "Expected 'fn' inside trait block")
             skip_nl(st)
         if peek_k(st) == "DEDENT":
             adv(st)
@@ -758,7 +775,9 @@ fn gen_stmt(st, locals, out, ind):
         return
     if k == "KW" and v == "enum":
         adv(st)
-        let ename = adv(st)[1]
+        if peek_k(st) != "ID":
+            fail_at(st, "Expected enum name")
+        let ename = st["mod_prefix"] + adv(st)[1]
         adv(st)
         adv(st)
         skip_nl(st)
@@ -767,7 +786,7 @@ fn gen_stmt(st, locals, out, ind):
         let ebt = st["enum_variants"]
         let vlist = []
         while peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
-            let vname = adv(st)[1]
+            let vname = st["mod_prefix"] + adv(st)[1]
             let arity = 0
             if peek_k(st) == "OP" and peek_v(st) == "(":
                 adv(st)
@@ -914,14 +933,26 @@ fn gen_stmt(st, locals, out, ind):
         return
     if k == "KW" and v == "use":
         adv(st)
+        if peek_k(st) != "STR":
+            fail_at(st, "Expected module path string after 'use'")
         let upath = adv(st)[1]
+        let alias = ""
+        if peek_k(st) == "ID" and peek_v(st) == "as":
+            adv(st)
+            alias = adv(st)[1]
+            let als = st["aliases"]
+            als[alias] = true
+        let inc_key = upath + "::" + alias
         let inc = st["included"]
-        if has(inc, upath):
+        if has(inc, inc_key):
             return
-        inc[upath] = true
+        inc[inc_key] = true
+        let mpre = ""
+        if alias != "":
+            mpre = alias + "_"
         let usrc = read_file(upath)
         let utoks = lex(usrc)
-        let sub_st = {"file": upath, "toks": utoks, "pos": 0, "protos": st["protos"], "closures": st["closures"], "fns": st["fns"], "methods": st["methods"], "included": inc, "structs": st["structs"], "enums": st["enums"], "enum_variants": st["enum_variants"], "traits": st["traits"], "supertraits": st["supertraits"], "derives": st["derives"], "var_types": st["var_types"], "cur_locals": locals, "try_envs": st["try_envs"], "last_ctor": "", "last_struct": st["last_struct"], "tmp": st["tmp"]}
+        let sub_st = {"file": upath, "toks": utoks, "pos": 0, "protos": st["protos"], "closures": st["closures"], "fns": st["fns"], "methods": st["methods"], "included": inc, "aliases": st["aliases"], "mod_prefix": mpre, "structs": st["structs"], "enums": st["enums"], "enum_variants": st["enum_variants"], "traits": st["traits"], "supertraits": st["supertraits"], "derives": st["derives"], "var_types": st["var_types"], "cur_locals": locals, "try_envs": st["try_envs"], "last_ctor": "", "last_struct": st["last_struct"], "tmp": st["tmp"]}
         skip_nl(sub_st)
         while peek_k(sub_st) != "EOF":
             gen_stmt(sub_st, locals, out, ind)
@@ -995,7 +1026,9 @@ fn gen_stmt(st, locals, out, ind):
         return
     if k == "KW" and v == "struct":
         adv(st)
-        let sname = adv(st)[1]
+        if peek_k(st) != "ID":
+            fail_at(st, "Expected struct name")
+        let sname = st["mod_prefix"] + adv(st)[1]
         if peek_k(st) == "OP" and peek_v(st) == "<":
             adv(st)
             while not (peek_k(st) == "OP" and peek_v(st) == ">") and peek_k(st) != "EOF":
@@ -1033,6 +1066,8 @@ fn gen_stmt(st, locals, out, ind):
         return
     if k == "KW" and v == "impl":
         adv(st)
+        if peek_k(st) != "ID":
+            fail_at(st, "Expected struct or trait name after 'impl'")
         let first_id = adv(st)[1]
         let tr_opt = ""
         let tname = first_id
@@ -1087,6 +1122,8 @@ fn gen_stmt(st, locals, out, ind):
                     push(st["fns"], l)
                 push(st["fns"], "    return slp_null();")
                 push(st["fns"], "}")
+            else:
+                fail_at(st, "Expected 'fn' inside impl block")
             skip_nl(st)
         if peek_k(st) == "DEDENT":
             adv(st)
@@ -1203,7 +1240,7 @@ fn gen_stmt(st, locals, out, ind):
         return
     if k == "KW" and v == "fn":
         adv(st)
-        let fname = adv(st)[1]
+        let fname = st["mod_prefix"] + adv(st)[1]
         if peek_k(st) == "OP" and peek_v(st) == "<":
             adv(st)
             while not (peek_k(st) == "OP" and peek_v(st) == ">") and peek_k(st) != "EOF":
@@ -1381,7 +1418,7 @@ fn compile_to_c(in_path, out_path):
     let toks = lex(src)
     let main_lines = []
     let main_locals = {}
-    let st = {"file": in_path, "toks": toks, "pos": 0, "protos": [], "closures": [], "fns": [], "methods": [], "included": {}, "structs": {}, "enums": {}, "enum_variants": {}, "traits": {}, "supertraits": {}, "derives": {}, "var_types": {}, "cur_locals": main_locals, "try_envs": [], "last_ctor": "", "last_struct": "", "tmp": 0}
+    let st = {"file": in_path, "toks": toks, "pos": 0, "protos": [], "closures": [], "fns": [], "methods": [], "included": {}, "aliases": {}, "mod_prefix": "", "structs": {}, "enums": {}, "enum_variants": {}, "traits": {}, "supertraits": {}, "derives": {}, "var_types": {}, "cur_locals": main_locals, "try_envs": [], "last_ctor": "", "last_struct": "", "tmp": 0}
     skip_nl(st)
     while peek_k(st) != "EOF":
         gen_stmt(st, main_locals, main_lines, "    ")

@@ -445,6 +445,7 @@ static SlpVal slp_get(SlpVal obj, SlpVal idx) {
         long long n = (long long)idx.as.num;
         if (n < 0) n += (long long)obj.as.list->len;
         if (n >= 0 && (size_t)n < obj.as.list->len) return obj.as.list->items[(size_t)n];
+        return slp_null();
     } else if (obj.kind == SLP_STR && idx.kind == SLP_NUM) {
         size_t slen = strlen(obj.as.str);
         long long n = (long long)idx.as.num;
@@ -453,19 +454,28 @@ static SlpVal slp_get(SlpVal obj, SlpVal idx) {
             char buf[2] = { obj.as.str[(size_t)n], '\0' };
             return slp_str(buf);
         }
+        return slp_null();
     } else if (obj.kind == SLP_MAP && idx.kind == SLP_STR) {
         SlpMap* m = obj.as.map;
         for (size_t i = 0; i < m->len; i++) {
             if (strcmp(m->keys[i], idx.as.str) == 0) return m->vals[i];
         }
+        return slp_null();
     }
-    return slp_null();
+    return slp_throw(slp_str("Invalid index operation"));
 }
 
 static void slp_set(SlpVal obj, SlpVal idx, SlpVal val) {
     if (obj.kind == SLP_LIST && idx.kind == SLP_NUM) {
-        size_t i = (size_t)idx.as.num;
-        if (i < obj.as.list->len) obj.as.list->items[i] = val;
+        long long len = (long long)obj.as.list->len;
+        long long pos = (long long)idx.as.num;
+        if (pos < 0) pos += len;
+        if (pos < 0 || pos >= len) {
+            slp_throw(slp_str("List index out of bounds"));
+            return;
+        }
+        obj.as.list->items[(size_t)pos] = val;
+        return;
     } else if (obj.kind == SLP_MAP && idx.kind == SLP_STR) {
         SlpMap* m = obj.as.map;
         for (size_t i = 0; i < m->len; i++) {
@@ -479,7 +489,9 @@ static void slp_set(SlpVal obj, SlpVal idx, SlpVal val) {
         m->keys[m->len] = slp_str(idx.as.str).as.str;
         m->vals[m->len] = val;
         m->len++;
+        return;
     }
+    slp_throw(slp_str("Invalid index assignment target"));
 }
 
 static SlpVal slp_has(SlpVal obj, SlpVal key) {

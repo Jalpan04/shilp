@@ -1,0 +1,28 @@
+use "tests/c99_fixtures/ns_a.slp" as a
+use "tests/c99_fixtures/ns_b.slp" as b
+
+let va = a.Ok(11)
+let vb = b.Ok("hi")
+
+match va:
+    a.Ok(n) => print("NS_A", n)
+    a.Idle => print("NS_A", "idle")
+
+match vb:
+    b.Ok(s) => print("NS_B", s)
+    b.Idle => print("NS_B", "idle")
+
+let bad_get = "no"
+try:
+    let _z = 42[0]
+catch err:
+    bad_get = err
+print("BAD_GET", bad_get)
+
+let bad_set = "no"
+let arr = [1, 2]
+try:
+    arr[99] = 5
+catch err:
+    bad_set = err
+print("BAD_SET", bad_set)
