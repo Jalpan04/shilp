@@ -168,6 +168,33 @@ static void* slp_alloc(size_t sz) {
     return p;
 }
 
+static void* slp_realloc(void* old_ptr, size_t new_sz) {
+    if (!old_ptr) return slp_alloc(new_sz);
+    size_t sz = new_sz ? new_sz : 1;
+    slp_arena_lock();
+    SlpArenaBlk* cur = g_slp_arena;
+    while (cur) {
+        if (cur->ptr == old_ptr) {
+            void* np = realloc(old_ptr, sz);
+            if (!np) { slp_arena_unlock(); fprintf(stderr, "Out of memory\n"); exit(1); }
+            cur->ptr = np;
+            slp_arena_unlock();
+            return np;
+        }
+        cur = cur->next;
+    }
+    slp_arena_unlock();
+    void* np = realloc(old_ptr, sz);
+    SlpArenaBlk* b = (SlpArenaBlk*)malloc(sizeof(SlpArenaBlk));
+    if (!np || !b) { fprintf(stderr, "Out of memory\n"); exit(1); }
+    b->ptr = np;
+    slp_arena_lock();
+    b->next = g_slp_arena;
+    g_slp_arena = b;
+    slp_arena_unlock();
+    return np;
+}
+
 static void slp_arena_free_all(void) {
     slp_arena_lock();
     while (g_slp_arena) {
@@ -345,7 +372,7 @@ static SlpVal slp_push(SlpVal l, SlpVal item) {
         SlpList* lst = l.as.list;
         if (lst->len >= lst->cap) {
             lst->cap = lst->cap ? lst->cap * 2 : 8;
-            lst->items = (SlpVal*)realloc(lst->items, lst->cap * sizeof(SlpVal));
+            lst->items = (SlpVal*)slp_realloc(lst->items, lst->cap * sizeof(SlpVal));
         }
         lst->items[lst->len++] = item;
     }
@@ -385,8 +412,8 @@ static void slp_set(SlpVal obj, SlpVal idx, SlpVal val) {
         }
         if (m->len >= m->cap) {
             m->cap = m->cap ? m->cap * 2 : 8;
-            m->keys = (char**)realloc(m->keys, m->cap * sizeof(char*));
-            m->vals = (SlpVal*)realloc(m->vals, m->cap * sizeof(SlpVal));
+            m->keys = (char**)slp_realloc(m->keys, m->cap * sizeof(char*));
+            m->vals = (SlpVal*)slp_realloc(m->vals, m->cap * sizeof(SlpVal));
         }
         m->keys[m->len] = slp_str(idx.as.str).as.str;
         m->vals[m->len] = val;

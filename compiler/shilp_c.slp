@@ -86,7 +86,7 @@ fn lex(src):
                     while i < n and (is_alpha(src[i]) or is_digit(src[i])):
                         id = id + src[i]
                         i = i + 1
-                    if id == "let" or id == "fn" or id == "return" or id == "if" or id == "else" or id == "while" or id == "for" or id == "in" or id == "and" or id == "or" or id == "not" or id == "true" or id == "false" or id == "break" or id == "continue" or id == "try" or id == "catch" or id == "struct" or id == "impl" or id == "use" or id == "null":
+                    if id == "let" or id == "fn" or id == "return" or id == "if" or id == "else" or id == "while" or id == "for" or id == "in" or id == "and" or id == "or" or id == "not" or id == "true" or id == "false" or id == "break" or id == "continue" or id == "try" or id == "catch" or id == "struct" or id == "impl" or id == "use" or id == "null" or id == "enum" or id == "match" or id == "trait":
                         push(toks, ["KW", id])
                     else:
                         push(toks, ["ID", id])
@@ -527,6 +527,9 @@ fn gen_block(st, locals, ind):
 fn gen_stmt(st, locals, out, ind):
     let k = peek_k(st)
     let v = peek_v(st)
+    if k == "KW" and (v == "enum" or v == "match" or v == "trait"):
+        print("[Shilp-C Error] Unsupported construct in Shilp-C backend:", v)
+        exit(1)
     if k == "KW" and v == "break":
         adv(st)
         let tenv_b = st["try_envs"]
@@ -578,9 +581,13 @@ fn gen_stmt(st, locals, out, ind):
     if k == "KW" and v == "use":
         adv(st)
         let upath = adv(st)[1]
+        let inc = st["included"]
+        if has(inc, upath):
+            return
+        inc[upath] = true
         let usrc = read_file(upath)
         let utoks = lex(usrc)
-        let sub_st = {"toks": utoks, "pos": 0, "protos": st["protos"], "fns": st["fns"], "structs": st["structs"], "derives": st["derives"], "var_types": st["var_types"], "try_envs": st["try_envs"], "last_ctor": "", "last_struct": st["last_struct"], "tmp": st["tmp"]}
+        let sub_st = {"toks": utoks, "pos": 0, "protos": st["protos"], "fns": st["fns"], "methods": st["methods"], "included": inc, "structs": st["structs"], "derives": st["derives"], "var_types": st["var_types"], "try_envs": st["try_envs"], "last_ctor": "", "last_struct": st["last_struct"], "tmp": st["tmp"]}
         skip_nl(sub_st)
         while peek_k(sub_st) != "EOF":
             gen_stmt(sub_st, locals, out, ind)
@@ -794,17 +801,20 @@ fn gen_stmt(st, locals, out, ind):
         adv(st)
         let pre = []
         let cond = gen_expr(st, pre)
-        for p in pre:
-            push(out, ind + p)
+        if len(pre) > 0:
+            push(out, ind + "while (1) {")
+            for p in pre:
+                push(out, ind + "    " + p)
+            push(out, ind + "    if (!slp_truthy(" + cond + ")) break;")
+            let wb = gen_block(st, locals, ind + "    ")
+            for l in wb:
+                push(out, l)
+            push(out, ind + "}")
+            return
         push(out, ind + "while (slp_truthy(" + cond + ")) {")
         let wb = gen_block(st, locals, ind + "    ")
         for l in wb:
             push(out, l)
-        if len(pre) > 0:
-            push(out, ind + "    {")
-            for p in pre:
-                push(out, ind + "        " + p)
-            push(out, ind + "    }")
         push(out, ind + "}")
         return
     if k == "KW" and v == "for":
@@ -818,6 +828,7 @@ fn gen_stmt(st, locals, out, ind):
         let tmp_l = next_tmp(st)
         let tmp_i = next_tmp(st)
         push(out, ind + "SlpVal " + tmp_l + " = " + iter + ";")
+        push(out, ind + "if (" + tmp_l + ".kind != SLP_LIST) slp_throw(slp_str(\"for loop expects a List\"));")
         push(out, ind + "for (size_t " + tmp_i + " = 0; " + tmp_i + " < " + tmp_l + ".as.list->len; " + tmp_i + "++) {")
         locals[var] = true
         push(out, ind + "    v_" + var + " = " + tmp_l + ".as.list->items[" + tmp_i + "];")
@@ -1000,7 +1011,7 @@ fn gen_stmt(st, locals, out, ind):
 fn compile_to_c(in_path, out_path):
     let src = read_file(in_path)
     let toks = lex(src)
-    let st = {"toks": toks, "pos": 0, "protos": [], "fns": [], "methods": [], "structs": {}, "derives": {}, "var_types": {}, "try_envs": [], "last_ctor": "", "last_struct": "", "tmp": 0}
+    let st = {"toks": toks, "pos": 0, "protos": [], "fns": [], "methods": [], "included": {}, "structs": {}, "derives": {}, "var_types": {}, "try_envs": [], "last_ctor": "", "last_struct": "", "tmp": 0}
     let main_lines = []
     let main_locals = {}
     skip_nl(st)
