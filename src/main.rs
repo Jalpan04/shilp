@@ -95,6 +95,50 @@ enum Commands {
     Add { spec: String },
 }
 
+fn is_arch_source(src: &str) -> bool {
+    match lexer::lex(src) {
+        Ok(toks) => toks.iter().any(|t| {
+            matches!(
+                t.kind,
+                lexer::TokenKind::Building
+                    | lexer::TokenKind::Site
+                    | lexer::TokenKind::Level
+                    | lexer::TokenKind::Room
+                    | lexer::TokenKind::Rule
+            )
+        }),
+        Err(_) => false,
+    }
+}
+
+fn build_arch(file: &str, out: &str, schedule: &str, pdf: &str) {
+    let Ok(building) = compile_file(file) else {
+        println!("Build blocked: fix errors before outputs are generated.");
+        std::process::exit(1);
+    };
+    let _ = fs::create_dir_all("out");
+    if let Some(p) = std::path::Path::new(out).parent() { let _ = fs::create_dir_all(p); }
+    if let Some(p) = std::path::Path::new(schedule).parent() { let _ = fs::create_dir_all(p); }
+    if let Some(p) = std::path::Path::new(pdf).parent() { let _ = fs::create_dir_all(p); }
+    svg::render_svg(&building, out);
+    svg::export_schedule_csv(&building, schedule);
+    svg::export_boq_csv(&building, "out/boq.csv");
+    export_dxf::export_dxf(&building, "out/plan.dxf");
+    let solids = geom3d::build_3d_solids(&building);
+    export_ifc::export_ifc(&building, &solids, "out/model.ifc");
+    geom3d::export_obj(&building, &solids, "out/model.obj");
+    geom3d::export_gltf(&solids, "out/model.gltf");
+    geom3d::export_stl(&solids, "out/model.stl");
+    svg::render_elevation_svg(&solids, "out/elevation.svg");
+    svg::render_elevation_svg_view(&solids, geom3d::CardinalView::North, "North Elevation", "out/elevation_north.svg");
+    svg::render_elevation_svg_view(&solids, geom3d::CardinalView::East, "East Elevation", "out/elevation_east.svg");
+    svg::render_elevation_svg_view(&solids, geom3d::CardinalView::West, "West Elevation", "out/elevation_west.svg");
+    svg::render_section_svg(&solids, "out/section.svg");
+    svg::export_sheet_svg(&building, "out/sheet.svg");
+    export_pdf::export_pdf_sheet(&building, pdf);
+    println!("Compiled A2 PDF Sheet -> {}", pdf);
+}
+
 fn compile_file(file: &str) -> Result<ast::Building, Vec<String>> {
     let Ok(src) = fs::read_to_string(file) else {
         return Err(vec![format!("Cannot read file '{}'", file)]);
@@ -137,16 +181,7 @@ fn main() {
             }
             let src = fs::read_to_string(&file).unwrap_or_default();
             // Token-aware classification (ignores comments and string literals)
-            let is_script = match lexer::lex(&src) {
-                Ok(toks) => {
-                    let has_arch = toks.iter().any(|t| matches!(
-                        t.kind,
-                        lexer::TokenKind::Building | lexer::TokenKind::Site | lexer::TokenKind::Level | lexer::TokenKind::Room | lexer::TokenKind::Rule
-                    ));
-                    !has_arch
-                }
-                Err(_) => false,
-            };
+            let is_script = !is_arch_source(&src);
             if is_script {
                 let res = (|| -> Result<Vec<vm_ast::VmStmt>, String> {
                     let toks = lexer::lex(&src).map_err(|(m, _)| m)?;
@@ -191,27 +226,7 @@ fn main() {
             }
         }
         Commands::Build { file, out, schedule, pdf } => {
-            let Ok(building) = compile_file(&file) else {
-                println!("Build blocked: fix errors before outputs are generated.");
-                std::process::exit(1);
-            };
-            svg::render_svg(&building, &out);
-            svg::export_schedule_csv(&building, &schedule);
-            svg::export_boq_csv(&building, "out/boq.csv");
-            export_dxf::export_dxf(&building, "out/plan.dxf");
-            let solids = geom3d::build_3d_solids(&building);
-            export_ifc::export_ifc(&building, &solids, "out/model.ifc");
-            geom3d::export_obj(&building, &solids, "out/model.obj");
-            geom3d::export_gltf(&solids, "out/model.gltf");
-            geom3d::export_stl(&solids, "out/model.stl");
-            svg::render_elevation_svg(&solids, "out/elevation.svg");
-            svg::render_elevation_svg_view(&solids, geom3d::CardinalView::North, "North Elevation", "out/elevation_north.svg");
-            svg::render_elevation_svg_view(&solids, geom3d::CardinalView::East, "East Elevation", "out/elevation_east.svg");
-            svg::render_elevation_svg_view(&solids, geom3d::CardinalView::West, "West Elevation", "out/elevation_west.svg");
-            svg::render_section_svg(&solids, "out/section.svg");
-            svg::export_sheet_svg(&building, "out/sheet.svg");
-            export_pdf::export_pdf_sheet(&building, &pdf);
-            println!("Compiled A2 PDF Sheet -> {}", pdf);
+            build_arch(&file, &out, &schedule, &pdf);
         }
         Commands::Inspect { file } => {
             let Ok(building) = compile_file(&file) else { std::process::exit(1); };
@@ -250,6 +265,11 @@ fn main() {
             }
         }
         Commands::Run { file, args } => {
+            let src = fs::read_to_string(&file).unwrap_or_default();
+            if is_arch_source(&src) {
+                build_arch(&file, "out/plan.svg", "out/schedule.csv", "out/sheet.pdf");
+                return;
+            }
             let handle = std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || vm::run_script(&file, args))
