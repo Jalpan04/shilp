@@ -404,7 +404,16 @@ fn gen_postfix(st, pre):
                     let rty = vt[recv_var]
                     e = "fn_" + rty + "_" + member + "(" + join_list(margs, ", ") + ")"
                 else:
-                    e = "fn_" + member + "(" + join_list(margs, ", ") + ")"
+                    let a1 = "slp_null()"
+                    let a2 = "slp_null()"
+                    let a3 = "slp_null()"
+                    if len(margs) > 1:
+                        a1 = margs[1]
+                    if len(margs) > 2:
+                        a2 = margs[2]
+                    if len(margs) > 3:
+                        a3 = margs[3]
+                    e = "slp_call_method(" + margs[0] + ", " + c_escape(member) + ", " + str(len(margs)) + ", " + a1 + ", " + a2 + ", " + a3 + ")"
                 recv_var = ""
             else:
                 e = "slp_get(" + e + ", slp_str(" + c_escape(member) + "))"
@@ -598,6 +607,7 @@ fn gen_stmt(st, locals, out, ind):
             if dr == "Show":
                 let ssig = "static SlpVal fn_" + dname + "_show(SlpVal v_self)"
                 push(st["protos"], ssig + ";")
+                push(st["methods"], [dname, "show", "1"])
                 push(st["fns"], ssig + " {")
                 let expr_s = "slp_str(" + c_escape(dname + " { ") + ")"
                 let di = 0
@@ -614,6 +624,7 @@ fn gen_stmt(st, locals, out, ind):
             if dr == "Eq":
                 let esig = "static SlpVal fn_" + dname + "_eq(SlpVal v_self, SlpVal v_other)"
                 push(st["protos"], esig + ";")
+                push(st["methods"], [dname, "eq", "2"])
                 push(st["fns"], esig + " {")
                 let ei = 0
                 while ei < len(sfields):
@@ -626,6 +637,7 @@ fn gen_stmt(st, locals, out, ind):
             if dr == "Json":
                 let jsig = "static SlpVal fn_" + dname + "_to_json(SlpVal v_self)"
                 push(st["protos"], jsig + ";")
+                push(st["methods"], [dname, "to_json", "1"])
                 push(st["fns"], jsig + " {")
                 let jexpr = "slp_str(\"{\")"
                 let ji = 0
@@ -643,11 +655,20 @@ fn gen_stmt(st, locals, out, ind):
     if k == "KW" and v == "struct":
         adv(st)
         let sname = adv(st)[1]
+        if peek_k(st) == "OP" and peek_v(st) == "<":
+            adv(st)
+            while not (peek_k(st) == "OP" and peek_v(st) == ">") and peek_k(st) != "EOF":
+                adv(st)
+            if peek_k(st) == "OP" and peek_v(st) == ">":
+                adv(st)
         let fields = []
         if peek_k(st) == "OP" and peek_v(st) == "(":
             adv(st)
             while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
                 let fnm = adv(st)[1]
+                if peek_k(st) == "OP" and peek_v(st) == ":":
+                    adv(st)
+                    adv(st)
                 push(fields, fnm)
                 if peek_k(st) == "OP" and peek_v(st) == ",":
                     adv(st)
@@ -697,6 +718,7 @@ fn gen_stmt(st, locals, out, ind):
                     push(sig_args, "SlpVal v_" + pn)
                 let sig = "static SlpVal fn_" + tname + "_" + mname + "(" + join_list(sig_args, ", ") + ")"
                 push(st["protos"], sig + ";")
+                push(st["methods"], [tname, mname, str(len(params))])
                 push(st["fns"], sig + " {")
                 let fbody = gen_block(st, fn_locals, "    ")
                 for vn in keys(fn_locals):
@@ -978,7 +1000,7 @@ fn gen_stmt(st, locals, out, ind):
 fn compile_to_c(in_path, out_path):
     let src = read_file(in_path)
     let toks = lex(src)
-    let st = {"toks": toks, "pos": 0, "protos": [], "fns": [], "structs": {}, "derives": {}, "var_types": {}, "try_envs": [], "last_ctor": "", "last_struct": "", "tmp": 0}
+    let st = {"toks": toks, "pos": 0, "protos": [], "fns": [], "methods": [], "structs": {}, "derives": {}, "var_types": {}, "try_envs": [], "last_ctor": "", "last_struct": "", "tmp": 0}
     let main_lines = []
     let main_locals = {}
     skip_nl(st)
@@ -995,6 +1017,8 @@ fn compile_to_c(in_path, out_path):
     c = c + "\nint main(int argc, char** argv) {\n"
     c = c + "    g_slp_argc = argc;\n"
     c = c + "    g_slp_argv = argv;\n"
+    for mt in st["methods"]:
+        c = c + "    slp_register_method(" + c_escape(mt[0]) + ", " + c_escape(mt[1]) + ", " + mt[2] + ", (void*)fn_" + mt[0] + "_" + mt[1] + ");\n"
     for vn in keys(main_locals):
         c = c + "    SlpVal v_" + vn + " = slp_null();\n"
     for l in main_lines:

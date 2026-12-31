@@ -71,6 +71,7 @@ static SLP_TLS jmp_buf* g_slp_try_env = NULL;
 static SLP_TLS SlpVal g_slp_last_err;
 
 static SlpVal slp_null(void);
+static SlpVal slp_str(const char* s);
 static SlpVal slp_ptr(void* p) { SlpVal v; v.kind = SLP_PTR; v.as.ptr = p; return v; }
 
 static SlpVal slp_throw(SlpVal err) {
@@ -79,6 +80,51 @@ static SlpVal slp_throw(SlpVal err) {
     fprintf(stderr, "Uncaught Shilp error: %s\n", err.kind == SLP_STR ? err.as.str : "(error)");
     exit(1);
     return slp_null();
+}
+
+typedef struct {
+    const char* type_name;
+    const char* method_name;
+    int arity;
+    void* fn;
+} SlpMethodEntry;
+
+#define SLP_MAX_METHODS 256
+static SlpMethodEntry g_slp_methods[SLP_MAX_METHODS];
+static int g_slp_method_count = 0;
+
+static void slp_register_method(const char* type_name, const char* method_name, int arity, void* fn) {
+    if (g_slp_method_count < SLP_MAX_METHODS) {
+        g_slp_methods[g_slp_method_count].type_name = type_name;
+        g_slp_methods[g_slp_method_count].method_name = method_name;
+        g_slp_methods[g_slp_method_count].arity = arity;
+        g_slp_methods[g_slp_method_count].fn = fn;
+        g_slp_method_count++;
+    }
+}
+
+static SlpVal slp_call_method(SlpVal recv, const char* method, int argc, SlpVal a1, SlpVal a2, SlpVal a3) {
+    if (recv.kind == SLP_MAP && recv.as.map) {
+        const char* tname = NULL;
+        for (size_t i = 0; i < recv.as.map->len; i++) {
+            if (strcmp(recv.as.map->keys[i], "_type") == 0 && recv.as.map->vals[i].kind == SLP_STR) {
+                tname = recv.as.map->vals[i].as.str;
+                break;
+            }
+        }
+        if (tname) {
+            for (int i = 0; i < g_slp_method_count; i++) {
+                SlpMethodEntry* e = &g_slp_methods[i];
+                if (strcmp(e->type_name, tname) == 0 && strcmp(e->method_name, method) == 0 && e->arity == argc) {
+                    if (argc == 1) return ((SlpVal(*)(SlpVal))e->fn)(recv);
+                    if (argc == 2) return ((SlpVal(*)(SlpVal, SlpVal))e->fn)(recv, a1);
+                    if (argc == 3) return ((SlpVal(*)(SlpVal, SlpVal, SlpVal))e->fn)(recv, a1, a2);
+                    if (argc == 4) return ((SlpVal(*)(SlpVal, SlpVal, SlpVal, SlpVal))e->fn)(recv, a1, a2, a3);
+                }
+            }
+        }
+    }
+    return slp_throw(slp_str("Method not found on value"));
 }
 
 static int g_slp_argc = 0;

@@ -18,6 +18,8 @@ pub enum Ty {
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
     Struct(String),
+    StructApp(String, Vec<Ty>),
+    Enum(String),
     Fn(Vec<Ty>, Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     Option(Box<Ty>),
@@ -43,6 +45,12 @@ impl Ty {
             Ty::List(t) => format!("List<{}>", t.display(ctx)),
             Ty::Map(k, v) => format!("Map<{}, {}>", k.display(ctx), v.display(ctx)),
             Ty::Struct(n) => n,
+            Ty::StructApp(n, args) => format!(
+                "{}<{}>",
+                n,
+                args.iter().map(|a| a.display(ctx)).collect::<Vec<_>>().join(", ")
+            ),
+            Ty::Enum(n) => n,
             Ty::Fn(ps, ret) => format!(
                 "fn({}) -> {}",
                 ps.iter().map(|p| p.display(ctx)).collect::<Vec<_>>().join(", "),
@@ -86,6 +94,9 @@ pub struct TcCtx {
     subs: HashMap<usize, Ty>,
     pub span_types: HashMap<(usize, usize), String>,
     structs: HashMap<String, Vec<(String, Ty)>>,
+    struct_generics: HashMap<String, Vec<usize>>,
+    enums: HashMap<String, Vec<(String, Vec<Ty>)>>,
+    enum_variants: HashMap<String, (String, Vec<Ty>)>,
     traits: HashMap<String, Vec<(String, usize)>>,
     methods: HashMap<(String, String), (Vec<Ty>, Ty)>,
     fns: HashMap<String, (Vec<Ty>, Ty)>,
@@ -112,6 +123,9 @@ impl TcCtx {
             subs: HashMap::new(),
             span_types: HashMap::new(),
             structs: HashMap::new(),
+            struct_generics: HashMap::new(),
+            enums: HashMap::new(),
+            enum_variants: HashMap::new(),
             traits: HashMap::new(),
             methods: HashMap::new(),
             fns: HashMap::new(),
@@ -137,6 +151,7 @@ impl TcCtx {
             Ty::Var(id) => mapping.get(id).cloned().unwrap_or_else(|| ty.clone()),
             Ty::List(t) => Ty::List(Box::new(self.instantiate(t, mapping))),
             Ty::Map(k, v) => Ty::Map(Box::new(self.instantiate(k, mapping)), Box::new(self.instantiate(v, mapping))),
+            Ty::StructApp(n, args) => Ty::StructApp(n.clone(), args.iter().map(|a| self.instantiate(a, mapping)).collect()),
             Ty::Result(o, e) => Ty::Result(Box::new(self.instantiate(o, mapping)), Box::new(self.instantiate(e, mapping))),
             Ty::Option(t) => Ty::Option(Box::new(self.instantiate(t, mapping))),
             Ty::Task(t) => Ty::Task(Box::new(self.instantiate(t, mapping))),
@@ -167,6 +182,7 @@ impl TcCtx {
             }
             Ty::List(x) => Ty::List(Box::new(self.resolve(x))),
             Ty::Map(k, v) => Ty::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
+            Ty::StructApp(n, args) => Ty::StructApp(n.clone(), args.iter().map(|a| self.resolve(a)).collect()),
             Ty::Fn(ps, r) => Ty::Fn(
                 ps.iter().map(|p| self.resolve(p)).collect(),
                 Box::new(self.resolve(r)),
@@ -186,6 +202,7 @@ impl TcCtx {
             Ty::List(x) | Ty::Option(x) | Ty::Task(x) | Ty::Chan(x) | Ty::Mutex(x) => {
                 self.occurs(id, &x)
             }
+            Ty::StructApp(_, args) => args.iter().any(|a| self.occurs(id, a)),
             Ty::Map(k, v) | Ty::Result(k, v) => self.occurs(id, &k) || self.occurs(id, &v),
             Ty::Fn(ps, r) => ps.iter().any(|p| self.occurs(id, p)) || self.occurs(id, &r),
             _ => false,
@@ -232,6 +249,16 @@ impl TcCtx {
                 Ok(other)
             }
             (Ty::List(x), Ty::List(y)) => Ok(Ty::List(Box::new(self.unify(&x, &y, span)?))),
+            (Ty::StructApp(n1, a1), Ty::StructApp(n2, a2)) if n1 == n2 && a1.len() == a2.len() => {
+                let mut out = Vec::new();
+                for (x, y) in a1.iter().zip(a2.iter()) {
+                    out.push(self.unify(x, y, span.clone())?);
+                }
+                Ok(Ty::StructApp(n1, out))
+            }
+            (Ty::StructApp(n1, _), Ty::Struct(n2)) | (Ty::Struct(n2), Ty::StructApp(n1, _)) if n1 == n2 => {
+                Ok(Ty::Struct(n1))
+            }
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => Ok(Ty::Map(
                 Box::new(self.unify(&k1, &k2, span.clone())?),
                 Box::new(self.unify(&v1, &v2, span)?),
@@ -283,7 +310,13 @@ impl TcCtx {
             "Task" => Ty::Task(Box::new(self.fresh())),
             "Chan" => Ty::Chan(Box::new(self.fresh())),
             "Mutex" => Ty::Mutex(Box::new(self.fresh())),
-            other => Ty::Struct(other.to_string()),
+            other => {
+                if self.enums.contains_key(other) {
+                    Ty::Enum(other.to_string())
+                } else {
+                    Ty::Struct(other.to_string())
+                }
+            }
         }
     }
 
@@ -297,6 +330,12 @@ impl TcCtx {
                     t.clone()
                 } else if let Some((ps, ret)) = self.fns.get(n) {
                     Ty::Fn(ps.clone(), Box::new(ret.clone()))
+                } else if let Some((ename, vfields)) = self.enum_variants.get(n) {
+                    if vfields.is_empty() {
+                        Ty::Enum(ename.clone())
+                    } else {
+                        Ty::Fn(vfields.clone(), Box::new(Ty::Enum(ename.clone())))
+                    }
                 } else {
                     let hint = env
                         .keys()
@@ -411,6 +450,24 @@ impl TcCtx {
                             self.fresh()
                         }
                     }
+                    Ty::StructApp(sname, targs) => {
+                        if let Some(fields) = self.structs.get(&sname).cloned() {
+                            if let Some((_, ft)) = fields.iter().find(|(fnm, _)| fnm == field) {
+                                if let Some(gids) = self.struct_generics.get(&sname).cloned() {
+                                    let mapping: HashMap<usize, Ty> = gids.into_iter().zip(targs.into_iter()).collect();
+                                    self.instantiate(ft, &mapping)
+                                } else {
+                                    ft.clone()
+                                }
+                            } else {
+                                let msg = format!("Struct '{}' has no field '{}'", sname, field);
+                                self.err("type.unknown_field", &msg, sp.clone());
+                                return Err(msg);
+                            }
+                        } else {
+                            self.fresh()
+                        }
+                    }
                     Ty::Map(_, v) => *v,
                     Ty::Json => Ty::Json,
                     Ty::Any => Ty::Any,
@@ -435,7 +492,7 @@ impl TcCtx {
                         "as_bool" => Ty::Bool,
                         _ => Ty::Json,
                     },
-                    Ty::Struct(sname) => {
+                    Ty::Struct(sname) | Ty::StructApp(sname, _) => {
                         let mkey = format!("{}::{}", sname, method);
                         self.cur_calls.insert(mkey.clone());
                         self.cur_uncaught_calls.insert(mkey);
@@ -570,10 +627,35 @@ impl TcCtx {
                         self.err("type.arity", &msg, sp.clone());
                         return Err(msg);
                     }
+                    if let Some(gids) = self.struct_generics.get(name).cloned() {
+                        let mut mapping = HashMap::new();
+                        let mut inst_args = Vec::new();
+                        for gid in gids {
+                            let tv = self.fresh();
+                            inst_args.push(tv.clone());
+                            mapping.insert(gid, tv);
+                        }
+                        for ((_, ft), a) in fields.iter().zip(atys.iter()) {
+                            let inst_ft = self.instantiate(ft, &mapping);
+                            self.unify(&inst_ft, a, sp.clone())?;
+                        }
+                        return Ok(Ty::StructApp(name.clone(), inst_args));
+                    }
                     for ((_, ft), a) in fields.iter().zip(atys.iter()) {
                         self.unify(ft, a, sp.clone())?;
                     }
                     return Ok(Ty::Struct(name.clone()));
+                }
+                if let Some((ename, vfields)) = self.enum_variants.get(name).cloned() {
+                    if vfields.len() != atys.len() {
+                        let msg = format!("Enum variant '{}::{}' expects {} arg(s), got {}", ename, name, vfields.len(), atys.len());
+                        self.err("type.arity", &msg, sp.clone());
+                        return Err(msg);
+                    }
+                    for (ft, a) in vfields.iter().zip(atys.iter()) {
+                        self.unify(ft, a, sp.clone())?;
+                    }
+                    return Ok(Ty::Enum(ename));
                 }
                 if name == "throw" {
                     let tag = match args.first() {
@@ -849,10 +931,67 @@ impl TcCtx {
         for s in stmts {
             match s {
                 VmStmt::FnDef(_, _, _, _, _, _)
-                | VmStmt::StructDef(_, _, _, _)
+                | VmStmt::StructDef(_, _, _, _, _)
+                | VmStmt::EnumDef(_, _, _)
                 | VmStmt::TraitDef(_, _, _)
                 | VmStmt::ImplBlock(_, _, _, _)
                 | VmStmt::UseMod(_, _) => {}
+                VmStmt::Match(scrut, arms, sp) => {
+                    let raw_st = self.check_expr(scrut, env)?;
+                    let st = self.resolve(&raw_st);
+                    let enum_name = match &st {
+                        Ty::Enum(e) => Some(e.clone()),
+                        _ => None,
+                    };
+                    let mut covered = HashSet::new();
+                    let mut has_wild = false;
+                    for (pat, binds, body) in arms {
+                        let mut arm_env = env.clone();
+                        if pat == "_" {
+                            has_wild = true;
+                        } else if let Some(ref ename) = enum_name {
+                            let variants = self.enums.get(ename).cloned().unwrap_or_default();
+                            if let Some((_, vfields)) = variants.iter().find(|(vn, _)| vn == pat) {
+                                if binds.len() != vfields.len() {
+                                    let msg = format!("Match arm '{}::{}' expects {} binding(s), got {}", ename, pat, vfields.len(), binds.len());
+                                    self.err("type.arity", &msg, sp.clone());
+                                    return Err(msg);
+                                }
+                                for (b, vt) in binds.iter().zip(vfields.iter()) {
+                                    arm_env.insert(b.clone(), vt.clone());
+                                }
+                                covered.insert(pat.clone());
+                            } else {
+                                let msg = format!("Unknown variant '{}' for enum '{}'", pat, ename);
+                                self.err("type.unknown_variant", &msg, sp.clone());
+                                return Err(msg);
+                            }
+                        } else {
+                            for b in binds {
+                                arm_env.insert(b.clone(), self.fresh());
+                            }
+                        }
+                        self.check_block(body, &mut arm_env, ret_ty, in_loop)?;
+                    }
+                    if let Some(ref ename) = enum_name {
+                        if !has_wild {
+                            let missing: Vec<String> = self
+                                .enums
+                                .get(ename)
+                                .cloned()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(vn, _)| vn)
+                                .filter(|vn| !covered.contains(vn))
+                                .collect();
+                            if !missing.is_empty() {
+                                let msg = format!("Non-exhaustive match on enum '{}': missing variant(s) {}", ename, missing.join(", "));
+                                self.err("type.non_exhaustive_match", &msg, sp.clone());
+                                return Err(msg);
+                            }
+                        }
+                    }
+                }
                 VmStmt::Let(name, ann, expr, sp) => {
                     let et = self.check_expr(expr, env)?;
                     let bound = if let Some(tname) = ann {
@@ -1021,11 +1160,24 @@ fn check_program_inner(ctx: &mut TcCtx, stmts: &[VmStmt]) -> Result<(), String> 
     // Pass 1: Register all structs, traits, function signatures, and impl methods
     for s in stmts {
         match s {
-            VmStmt::StructDef(name, fields, derives, _) => {
+            VmStmt::StructDef(name, generics, fields, derives, _) => {
+                let mut gmap: HashMap<String, Ty> = HashMap::new();
+                let mut gids = Vec::new();
+                for g in generics {
+                    let tv = ctx.fresh();
+                    if let Ty::Var(id) = tv { gids.push(id); }
+                    gmap.insert(g.clone(), tv);
+                }
+                if !gids.is_empty() {
+                    ctx.struct_generics.insert(name.clone(), gids);
+                }
                 let fs = fields
                     .iter()
                     .map(|(fnm, ann)| {
-                        let t = ann.as_deref().map(|a| ctx.parse_ty_name(a)).unwrap_or_else(|| ctx.fresh());
+                        let t = ann
+                            .as_deref()
+                            .map(|a| gmap.get(a).cloned().unwrap_or_else(|| ctx.parse_ty_name(a)))
+                            .unwrap_or_else(|| ctx.fresh());
                         (fnm.clone(), t)
                     })
                     .collect();
@@ -1047,6 +1199,18 @@ fn check_program_inner(ctx: &mut TcCtx, stmts: &[VmStmt]) -> Result<(), String> 
                         _ => {}
                     }
                 }
+            }
+            VmStmt::EnumDef(ename, variants, _) => {
+                let mut vlist = Vec::new();
+                for (vname, vfields) in variants {
+                    let ftys: Vec<Ty> = vfields
+                        .iter()
+                        .map(|(_, ann)| ann.as_deref().map(|a| ctx.parse_ty_name(a)).unwrap_or_else(|| ctx.fresh()))
+                        .collect();
+                    ctx.enum_variants.insert(vname.clone(), (ename.clone(), ftys.clone()));
+                    vlist.push((vname.clone(), ftys));
+                }
+                ctx.enums.insert(ename.clone(), vlist);
             }
             VmStmt::TraitDef(name, reqs, _) => {
                 ctx.traits.insert(name.clone(), reqs.clone());

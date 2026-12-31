@@ -167,7 +167,9 @@ pub enum VmStmt {
     While(VmExpr, Vec<VmStmt>, Range<usize>),
     For(String, VmExpr, Vec<VmStmt>, Range<usize>),
     FnDef(String, Vec<(String, Option<String>)>, Option<String>, FnMeta, Vec<VmStmt>, Range<usize>),
-    StructDef(String, Vec<(String, Option<String>)>, Vec<String>, Range<usize>),
+    StructDef(String, Vec<String>, Vec<(String, Option<String>)>, Vec<String>, Range<usize>),
+    EnumDef(String, Vec<(String, Vec<(String, Option<String>)>)>, Range<usize>),
+    Match(VmExpr, Vec<(String, Vec<String>, Vec<VmStmt>)>, Range<usize>),
     TraitDef(String, Vec<(String, usize)>, Range<usize>),
     ImplBlock(String, Option<String>, Vec<(String, Vec<(String, Option<String>)>, Option<String>, Vec<VmStmt>)>, Range<usize>),
     UseMod(Vec<String>, Range<usize>),
@@ -190,7 +192,9 @@ impl VmStmt {
             | VmStmt::While(_, _, s)
             | VmStmt::For(_, _, _, s)
             | VmStmt::FnDef(_, _, _, _, _, s)
-            | VmStmt::StructDef(_, _, _, s)
+            | VmStmt::StructDef(_, _, _, _, s)
+            | VmStmt::EnumDef(_, _, s)
+            | VmStmt::Match(_, _, s)
             | VmStmt::TraitDef(_, _, s)
             | VmStmt::ImplBlock(_, _, _, s)
             | VmStmt::UseMod(_, s)

@@ -340,6 +340,7 @@ fn eval_call_to_val(
         fns: HashMap::new(),
         fn_meta: HashMap::new(),
         structs: HashMap::new(),
+        enums: HashMap::new(),
         derives: HashMap::new(),
         methods: HashMap::new(),
         cli_args: vec![],

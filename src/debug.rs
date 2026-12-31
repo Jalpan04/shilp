@@ -17,6 +17,7 @@ pub fn run_debug(file: &str, cli_args: Vec<String>) -> Result<(), String> {
         fns: HashMap::new(),
         fn_meta: HashMap::new(),
         structs: HashMap::new(),
+        enums: HashMap::new(),
         derives: HashMap::new(),
         methods: HashMap::new(),
         cli_args,

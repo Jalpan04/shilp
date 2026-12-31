@@ -208,6 +208,16 @@ impl Parser {
                 }
                 self.adv();
                 let (name, _) = self.expect_id("Expected struct name")?;
+                let mut generics = Vec::new();
+                if *self.peek() == TokenKind::Lt {
+                    self.adv();
+                    while *self.peek() != TokenKind::Gt && *self.peek() != TokenKind::Eof {
+                        let (g, _) = self.expect_id("Expected generic type parameter")?;
+                        generics.push(g);
+                        if *self.peek() == TokenKind::Comma { self.adv(); } else { break; }
+                    }
+                    self.expect(TokenKind::Gt, "Expected '>' after struct generics")?;
+                }
                 self.expect(TokenKind::LParen, "Expected '('")?;
                 let mut fields = Vec::new();
                 while *self.peek() != TokenKind::RParen && *self.peek() != TokenKind::Eof {
@@ -222,11 +232,21 @@ impl Parser {
                     if *self.peek() == TokenKind::Comma { self.adv(); } else { break; }
                 }
                 let end_sp = self.expect(TokenKind::RParen, "Expected ')'")?;
-                Ok(VmStmt::StructDef(name, fields, derives, start..end_sp.end))
+                Ok(VmStmt::StructDef(name, generics, fields, derives, start..end_sp.end))
             }
             TokenKind::Struct => {
                 self.adv();
                 let (name, _) = self.expect_id("Expected struct name")?;
+                let mut generics = Vec::new();
+                if *self.peek() == TokenKind::Lt {
+                    self.adv();
+                    while *self.peek() != TokenKind::Gt && *self.peek() != TokenKind::Eof {
+                        let (g, _) = self.expect_id("Expected generic type parameter")?;
+                        generics.push(g);
+                        if *self.peek() == TokenKind::Comma { self.adv(); } else { break; }
+                    }
+                    self.expect(TokenKind::Gt, "Expected '>' after struct generics")?;
+                }
                 self.expect(TokenKind::LParen, "Expected '('")?;
                 let mut fields = Vec::new();
                 while *self.peek() != TokenKind::RParen && *self.peek() != TokenKind::Eof {
@@ -241,7 +261,80 @@ impl Parser {
                     if *self.peek() == TokenKind::Comma { self.adv(); } else { break; }
                 }
                 let end_sp = self.expect(TokenKind::RParen, "Expected ')'")?;
-                Ok(VmStmt::StructDef(name, fields, vec![], start..end_sp.end))
+                Ok(VmStmt::StructDef(name, generics, fields, vec![], start..end_sp.end))
+            }
+            TokenKind::Enum => {
+                self.adv();
+                let (ename, _) = self.expect_id("Expected enum name")?;
+                self.expect(TokenKind::Colon, "Expected ':' after enum name")?;
+                self.expect(TokenKind::Newline, "Expected newline after ':'")?;
+                self.skip_nl();
+                self.expect(TokenKind::Indent, "Expected indented enum variants")?;
+                let mut variants = Vec::new();
+                while *self.peek() != TokenKind::Dedent && *self.peek() != TokenKind::Eof {
+                    let (vname, _) = self.expect_id("Expected variant name")?;
+                    let mut vfields = Vec::new();
+                    if *self.peek() == TokenKind::LParen {
+                        self.adv();
+                        while *self.peek() != TokenKind::RParen && *self.peek() != TokenKind::Eof {
+                            let (fnm, _) = self.expect_id("Expected variant field name")?;
+                            let fty = if *self.peek() == TokenKind::Colon {
+                                self.adv();
+                                Some(self.expect_id("Expected variant field type")?.0)
+                            } else {
+                                None
+                            };
+                            vfields.push((fnm, fty));
+                            if *self.peek() == TokenKind::Comma { self.adv(); } else { break; }
+                        }
+                        self.expect(TokenKind::RParen, "Expected ')' after variant fields")?;
+                    }
+                    variants.push((vname, vfields));
+                    self.skip_nl();
+                }
+                if *self.peek() == TokenKind::Dedent { self.adv(); }
+                Ok(VmStmt::EnumDef(ename, variants, start..self.peek_span().start))
+            }
+            TokenKind::Match => {
+                self.adv();
+                let scrut = self.parse_expr()?;
+                self.expect(TokenKind::Colon, "Expected ':' after match expression")?;
+                self.expect(TokenKind::Newline, "Expected newline after ':'")?;
+                self.skip_nl();
+                self.expect(TokenKind::Indent, "Expected indented match arms")?;
+                let mut arms = Vec::new();
+                while *self.peek() != TokenKind::Dedent && *self.peek() != TokenKind::Eof {
+                    let (pat, _) = self.expect_id("Expected variant name or '_' in match arm")?;
+                    let mut binds = Vec::new();
+                    if *self.peek() == TokenKind::LParen {
+                        self.adv();
+                        while *self.peek() != TokenKind::RParen && *self.peek() != TokenKind::Eof {
+                            let (b, _) = self.expect_id("Expected pattern binding name")?;
+                            binds.push(b);
+                            if *self.peek() == TokenKind::Comma { self.adv(); } else { break; }
+                        }
+                        self.expect(TokenKind::RParen, "Expected ')' after pattern bindings")?;
+                    }
+                    self.expect(TokenKind::FatArrow, "Expected '=>' in match arm")?;
+                    let body = if *self.peek() == TokenKind::Newline {
+                        self.adv();
+                        self.skip_nl();
+                        self.expect(TokenKind::Indent, "Expected indented match arm body")?;
+                        let mut b = Vec::new();
+                        while *self.peek() != TokenKind::Dedent && *self.peek() != TokenKind::Eof {
+                            b.push(self.parse_stmt()?);
+                            self.skip_nl();
+                        }
+                        if *self.peek() == TokenKind::Dedent { self.adv(); }
+                        b
+                    } else {
+                        vec![self.parse_stmt()?]
+                    };
+                    arms.push((pat, binds, body));
+                    self.skip_nl();
+                }
+                if *self.peek() == TokenKind::Dedent { self.adv(); }
+                Ok(VmStmt::Match(scrut, arms, start..self.peek_span().start))
             }
             TokenKind::Ident(ref kw) if kw == "verify" => {
                 self.adv();
@@ -635,6 +728,7 @@ pub struct Env {
     pub fns: HashMap<String, (Vec<String>, Vec<VmStmt>)>,
     pub fn_meta: HashMap<String, FnMeta>,
     pub structs: HashMap<String, Vec<String>>,
+    pub enums: HashMap<String, (String, usize)>,
     pub derives: HashMap<String, Vec<String>>,
     pub methods: HashMap<(String, String), (Vec<String>, Vec<VmStmt>)>,
     pub cli_args: Vec<String>,
@@ -697,6 +791,12 @@ pub fn eval_e(
                 Ok(v.clone())
             } else if let Some((params, body)) = env.fns.get(n) {
                 Ok(Value::Closure(params.clone(), body.clone(), HashMap::new()))
+            } else if let Some((ename, 0)) = env.enums.get(n) {
+                let mut m = HashMap::new();
+                m.insert("_enum".into(), Value::Str(ename.clone()));
+                m.insert("_tag".into(), Value::Str(n.clone()));
+                m.insert("_fields".into(), Value::List(Rc::new(RefCell::new(vec![]))));
+                Ok(Value::Map(Rc::new(RefCell::new(m))))
             } else {
                 Err(fmt_err(&format!("Undefined variable '{}'", n), sp, env, stack))
             }
@@ -1142,7 +1242,7 @@ pub fn call_fn(
             let target = args.into_iter().next().ok_or("spawn expects fn or closure")?;
             let env_c = Env {
                 fns: env.fns.clone(), fn_meta: env.fn_meta.clone(), structs: env.structs.clone(),
-                derives: env.derives.clone(), methods: env.methods.clone(),
+                enums: env.enums.clone(), derives: env.derives.clone(), methods: env.methods.clone(),
                 cli_args: vec![], src: env.src.clone(), file: env.file.clone(),
             };
             let handle = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
@@ -1203,6 +1303,16 @@ pub fn call_fn(
                 for (f, v) in fields.iter().zip(args.into_iter()) { m.insert(f.clone(), v); }
                 return Ok(Value::Map(Rc::new(RefCell::new(m))));
             }
+            if let Some((ename, arity)) = env.enums.get(name) {
+                if args.len() != *arity {
+                    return Err(format!("Enum variant '{}::{}' expects {} arg(s), got {}", ename, name, arity, args.len()));
+                }
+                let mut m = HashMap::new();
+                m.insert("_enum".into(), Value::Str(ename.clone()));
+                m.insert("_tag".into(), Value::Str(name.to_string()));
+                m.insert("_fields".into(), Value::List(Rc::new(RefCell::new(args))));
+                return Ok(Value::Map(Rc::new(RefCell::new(m))));
+            }
             let Some((params, body)) = env.fns.get(name) else {
                 return Err(format!("Undefined function '{}'", name));
             };
@@ -1245,10 +1355,51 @@ pub fn exec_block(
     for s in stmts {
         match s {
             VmStmt::FnDef(_, _, _, _, _, _)
-            | VmStmt::StructDef(_, _, _, _)
+            | VmStmt::StructDef(_, _, _, _, _)
+            | VmStmt::EnumDef(_, _, _)
             | VmStmt::TraitDef(_, _, _)
             | VmStmt::ImplBlock(_, _, _, _)
             | VmStmt::UseMod(_, _) => {}
+            VmStmt::Match(scrut, arms, sp) => {
+                let val = eval_e(scrut, vars, env, stack)?;
+                let (tag, payload) = match val {
+                    Value::Map(ref m) => {
+                        let mb = m.borrow();
+                        let t = mb.get("_tag").map(|v| v.display()).unwrap_or_default();
+                        let f = match mb.get("_fields") {
+                            Some(Value::List(l)) => l.borrow().clone(),
+                            _ => vec![],
+                        };
+                        (t, f)
+                    }
+                    other => (other.display(), vec![]),
+                };
+                let mut matched = false;
+                for (pat, binds, body) in arms {
+                    if pat == "_" || *pat == tag {
+                        matched = true;
+                        let saved: Vec<(String, Option<Value>)> = binds.iter().map(|b| (b.clone(), vars.get(b).cloned())).collect();
+                        for (b, v) in binds.iter().zip(payload.iter()) {
+                            vars.insert(b.clone(), v.clone());
+                        }
+                        let res = exec_block(body, vars, env, stack)?;
+                        for (b, prev) in saved {
+                            match prev {
+                                Some(pv) => { vars.insert(b, pv); }
+                                None => { vars.remove(&b); }
+                            }
+                        }
+                        match res {
+                            Flow::None => {}
+                            flow => return Ok(flow),
+                        }
+                        break;
+                    }
+                }
+                if !matched {
+                    return Err(fmt_err(&format!("Non-exhaustive match for tag '{}'", tag), sp, env, stack));
+                }
+            }
             VmStmt::Let(n, _, e, _) | VmStmt::Assign(n, e, _) => {
                 let v = eval_e(e, vars, env, stack)?;
                 vars.insert(n.clone(), v);
@@ -1360,11 +1511,17 @@ pub fn register_defs(stmts: &[VmStmt], env: &mut Env, flat_out: &mut Vec<VmStmt>
                 env.fn_meta.insert(n.clone(), meta.clone());
                 flat_out.push(s.clone());
             }
-            VmStmt::StructDef(n, fs, derives, _) => {
+            VmStmt::StructDef(n, _, fs, derives, _) => {
                 let fnames: Vec<String> = fs.iter().map(|(f, _)| f.clone()).collect();
                 env.structs.insert(n.clone(), fnames);
                 if !derives.is_empty() {
                     env.derives.insert(n.clone(), derives.clone());
+                }
+                flat_out.push(s.clone());
+            }
+            VmStmt::EnumDef(ename, variants, _) => {
+                for (vname, vfields) in variants {
+                    env.enums.insert(vname.clone(), (ename.clone(), vfields.len()));
                 }
                 flat_out.push(s.clone());
             }
@@ -1396,7 +1553,7 @@ pub fn run_script(file: &str, cli_args: Vec<String>) -> Result<(), String> {
     let stmts = Parser::new(tokens).parse_program()?;
     let mut env = Env {
         fns: HashMap::new(), fn_meta: HashMap::new(), structs: HashMap::new(),
-        derives: HashMap::new(), methods: HashMap::new(),
+        enums: HashMap::new(), derives: HashMap::new(), methods: HashMap::new(),
         cli_args, src: src.clone(), file: file.to_string(),
     };
     let mut all_stmts = Vec::new();
@@ -1413,7 +1570,7 @@ pub fn run_repl() {
     println!("Shilp Interactive REPL (type 'exit' to quit)");
     let mut env = Env {
         fns: HashMap::new(), fn_meta: HashMap::new(), structs: HashMap::new(),
-        derives: HashMap::new(), methods: HashMap::new(),
+        enums: HashMap::new(), derives: HashMap::new(), methods: HashMap::new(),
         cli_args: vec![], src: String::new(), file: "<repl>".into(),
     };
     let mut vars = HashMap::new();
