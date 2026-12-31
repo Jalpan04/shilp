@@ -1,0 +1,7 @@
+enum Status:
+    Ok(n: Num)
+    Pending
+
+enum Result2:
+    Ok(v: Str)
+    Err2(m: Str)

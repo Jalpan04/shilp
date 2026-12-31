@@ -1,0 +1,79 @@
+use "tests/c99_fixtures/enum_mod.slp"
+use "tests/c99_fixtures/enum_mod.slp"
+
+enum Wrapper:
+    Wrap(inner)
+    NoneW
+
+fn describe(s):
+    match s:
+        OkVal(n) => return "ok:" + str(n)
+        Idle => return "idle"
+
+fn shadow_idle(Idle):
+    return Idle + 1
+
+fn get_item(n):
+    let it = Item(n)
+    return it
+
+print("MOD_SHOW", get_item("beam").show())
+print("MOD_TAG", get_item("col").tag())
+print("MOD_OK", describe(OkVal(7)))
+print("MOD_IDLE", describe(Idle))
+print("MOD_SHADOW", shadow_idle(41))
+
+let wrapped = Wrap(OkVal(9))
+match wrapped:
+    Wrap(inner) =>
+        print("NESTED", describe(inner))
+    NoneW =>
+        print("NESTED", "none")
+
+let i = 0
+while len([i]) == 1 and i < 3:
+    i = i + 1
+print("WHILE_OK", i)
+
+let acc = 0
+for v in [OkVal(1), Idle, OkVal(2), OkVal(3)]:
+    match v:
+        Idle =>
+            continue
+        OkVal(n) =>
+            if n == 3:
+                break
+            acc = acc + n
+print("LOOP_MATCH", acc)
+
+let caught = "no"
+try:
+    for x in 42:
+        print(x)
+catch err:
+    caught = err
+print("FOR_GUARD", caught)
+
+let caught_match = "no"
+try:
+    match Idle:
+        OkVal(n) => print(n)
+catch err:
+    caught_match = err
+print("MISSING_ARM", caught_match)
+
+let nested_path = "out/_c99_mkdir_test/deep/file.txt"
+write_file(nested_path, "ok")
+print("WRITE_NESTED", read_file(nested_path))
+
+let big = []
+let k = 0
+while k < 100:
+    push(big, k)
+    k = k + 1
+let m = {}
+let j = 0
+while j < 40:
+    m["k" + str(j)] = j
+    j = j + 1
+print("ARENA_GROW", len(big), len(m))

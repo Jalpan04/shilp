@@ -1,0 +1,10 @@
+enum Status:
+    OkVal(n: Num)
+    Idle
+
+@derive(Show)
+struct Item(name)
+
+impl Item:
+    fn tag(self):
+        return "[" + self.name + "]"

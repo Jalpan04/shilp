@@ -1,0 +1,7 @@
+enum Pair:
+    Two(a: Num, b: Num)
+    Zero
+
+match Two(1, 2):
+    Two(only_one) => print(only_one)
+    Zero => print(0)

@@ -152,6 +152,7 @@ static void slp_arena_unlock(void) {
     LeaveCriticalSection(&g_slp_arena_cs);
 }
 #else
+#include <sys/stat.h>
 static void slp_arena_lock(void) {}
 static void slp_arena_unlock(void) {}
 #endif
@@ -463,9 +464,31 @@ static SlpVal slp_read_file(SlpVal path) {
     SlpVal v; v.kind = SLP_STR; v.as.str = buf; return v;
 }
 
+static void slp_ensure_parent_dirs(const char* path) {
+    char buf[1024];
+    size_t n = strlen(path);
+    if (n >= sizeof(buf)) return;
+    memcpy(buf, path, n + 1);
+    for (size_t i = 0; i < n; i++) {
+        if (buf[i] == '/' || buf[i] == '\\') {
+            if (i == 0 || (i == 2 && buf[1] == ':')) continue;
+            char saved = buf[i];
+            buf[i] = '\0';
+#ifdef _WIN32
+            CreateDirectoryA(buf, NULL);
+#else
+            mkdir(buf, 0755);
+#endif
+            buf[i] = saved;
+        }
+    }
+}
+
 static SlpVal slp_write_file(SlpVal path, SlpVal content) {
-    FILE* f = fopen(slp_to_cstr(path), "wb");
-    if (!f) { fprintf(stderr, "Cannot write '%s'\n", slp_to_cstr(path)); exit(1); }
+    const char* p = slp_to_cstr(path);
+    slp_ensure_parent_dirs(p);
+    FILE* f = fopen(p, "wb");
+    if (!f) { fprintf(stderr, "Cannot write '%s'\n", p); exit(1); }
     const char* s = slp_to_cstr(content);
     fwrite(s, 1, strlen(s), f);
     fclose(f);

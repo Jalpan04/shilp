@@ -483,6 +483,9 @@ fn gen_primary(st, pre):
                 return stmp
             if has(st["enums"], v):
                 let einfo = st["enums"][v]
+                if str(len(args)) != einfo[1]:
+                    print("[Shilp-C Error] Enum variant arity mismatch:", v, "expects", einfo[1], "got", str(len(args)))
+                    exit(1)
                 let etmp = next_tmp(st)
                 let ftmp = next_tmp(st)
                 push(pre, "SlpVal " + etmp + " = slp_map();")
@@ -576,6 +579,9 @@ fn gen_stmt(st, locals, out, ind):
                         adv(st)
                 if peek_k(st) == "OP" and peek_v(st) == ")":
                     adv(st)
+            if has(en, vname) and en[vname][0] != ename:
+                print("[Shilp-C Error] Enum variant collision:", vname, "already defined in", en[vname][0], "and redeclared in", ename)
+                exit(1)
             en[vname] = [ename, str(arity)]
             skip_nl(st)
         if peek_k(st) == "DEDENT":
@@ -612,6 +618,10 @@ fn gen_stmt(st, locals, out, ind):
                     adv(st)
             if peek_k(st) == "OP" and peek_v(st) == "=>":
                 adv(st)
+            if pat != "_" and has(st["enums"], pat):
+                if str(len(binds)) != st["enums"][pat][1]:
+                    print("[Shilp-C Error] Match arm arity mismatch:", pat, "expects", st["enums"][pat][1], "got", str(len(binds)))
+                    exit(1)
             if pat == "_":
                 has_wild = true
                 if arm_idx == 0:

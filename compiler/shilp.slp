@@ -23,7 +23,23 @@ fn lex_slp(src):
             i = i + 1
             let s = ""
             while i < n and src[i] != "\"":
-                s = s + src[i]
+                if src[i] == "\\" and i + 1 < n:
+                    i = i + 1
+                    let esc = src[i]
+                    if esc == "n":
+                        s = s + "\n"
+                    else if esc == "r":
+                        s = s + "\r"
+                    else if esc == "t":
+                        s = s + "\t"
+                    else if esc == "\"":
+                        s = s + "\""
+                    else if esc == "\\":
+                        s = s + "\\"
+                    else:
+                        s = s + esc
+                else:
+                    s = s + src[i]
                 i = i + 1
             i = i + 1
             push(tokens, ["STR", s])
@@ -62,9 +78,13 @@ fn to_meters(val, unit):
 fn eval_val(tok, vars):
     if tok[0] == "NUM":
         return to_meters(num(tok[1]), tok[2])
-    if tok[0] == "ID" and has(vars, tok[1]):
-        return vars[tok[1]]
-    return 0
+    if tok[0] == "ID":
+        if has(vars, tok[1]):
+            return vars[tok[1]]
+        print("[Stage-1 Error] Unknown variable:", tok[1])
+        exit(1)
+    print("[Stage-1 Error] Expected number or variable, got:", tok[1])
+    exit(1)
 
 # Translated from src/solver.rs: Topological Layout Solver (Kahn's algorithm + cycle detection)
 fn solve_rooms(rooms):
@@ -80,7 +100,10 @@ fn solve_rooms(rooms):
     for r in rooms:
         let rel = r["rel"]
         let tgt = r["target"]
-        if rel != "" and has(by_name, tgt):
+        if rel != "":
+            if not has(by_name, tgt):
+                print("[Stage-1 Error] Room", r["name"], "references unknown target:", tgt)
+                exit(1)
             in_deg[r["name"]] = in_deg[r["name"]] + 1
             push(deps[tgt], r["name"])
 
@@ -126,6 +149,9 @@ fn solve_rooms(rooms):
         exit(1)
     return rooms
 
+fn is_bedroom_kind(k):
+    return k == "Bedroom" or k == "bedroom" or k == "MasterBedroom" or k == "GuestBedroom"
+
 # Translated from src/rules.rs: Overlap & Habitable Width Checker
 fn check_room_rules(rooms):
     let violations = 0
@@ -133,7 +159,7 @@ fn check_room_rules(rooms):
     let i = 0
     while i < n:
         let a = rooms[i]
-        if a["kind"] == "Bedroom" and a["w"] < 2.4:
+        if is_bedroom_kind(a["kind"]) and a["w"] < 2.4:
             print("[Rule Fail] Bedroom", a["name"], "width", a["w"], "< 2.4m (NBC Part 3)")
             violations = violations + 1
         let j = i + 1
@@ -258,7 +284,7 @@ fn compile_slp(path):
 
     # Emit SVG + DXF + OBJ + CSV + BOQ purely from .slp
     let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"900\" height=\"600\" style=\"background:#f8fafc;font-family:monospace\">"
-    let dxf = "0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+    let dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n6\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
     let obj = "# Self-Hosted Shilp OBJ\n"
     let csv = "Level,Room,Kind,X,Y,Width,Depth,Area\n"
     let sc = 45
@@ -307,6 +333,8 @@ fn compile_slp(path):
         obj = obj + "f " + str(voff + 1) + " " + str(voff + 2) + " " + str(voff + 6) + " " + str(voff + 5) + "\n"
         obj = obj + "f " + str(voff + 2) + " " + str(voff + 3) + " " + str(voff + 7) + " " + str(voff + 6) + "\n"
         obj = obj + "f " + str(voff + 3) + " " + str(voff) + " " + str(voff + 4) + " " + str(voff + 7) + "\n"
+        obj = obj + "f " + str(voff + 3) + " " + str(voff + 2) + " " + str(voff + 1) + " " + str(voff) + "\n"
+        obj = obj + "f " + str(voff + 4) + " " + str(voff + 5) + " " + str(voff + 6) + " " + str(voff + 7) + "\n"
         voff = voff + 8
 
     svg = svg + "</svg>"
