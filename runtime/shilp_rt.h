@@ -37,7 +37,8 @@ typedef enum {
     SLP_BOOL,
     SLP_LIST,
     SLP_MAP,
-    SLP_PTR
+    SLP_PTR,
+    SLP_CLOSURE
 } SlpKind;
 
 typedef struct SlpVal SlpVal;
@@ -55,6 +56,11 @@ typedef struct {
     size_t cap;
 } SlpMap;
 
+typedef struct {
+    void* fn;
+    SlpMap* env;
+} SlpClosure;
+
 struct SlpVal {
     SlpKind kind;
     union {
@@ -64,6 +70,7 @@ struct SlpVal {
         SlpList* list;
         SlpMap* map;
         void* ptr;
+        SlpClosure* closure;
     } as;
 };
 
@@ -157,10 +164,25 @@ static void slp_arena_lock(void) {}
 static void slp_arena_unlock(void) {}
 #endif
 
+#ifndef SLP_MALLOC
+#define SLP_MALLOC(sz) malloc(sz)
+#endif
+#ifndef SLP_CALLOC
+#define SLP_CALLOC(n, sz) calloc((n), (sz))
+#endif
+#ifndef SLP_REALLOC
+#define SLP_REALLOC(p, sz) realloc((p), (sz))
+#endif
+
 static void* slp_alloc(size_t sz) {
-    void* p = calloc(1, sz ? sz : 1);
-    SlpArenaBlk* b = (SlpArenaBlk*)malloc(sizeof(SlpArenaBlk));
-    if (!p || !b) { fprintf(stderr, "Out of memory\n"); exit(1); }
+    void* p = SLP_CALLOC(1, sz ? sz : 1);
+    SlpArenaBlk* b = (SlpArenaBlk*)SLP_MALLOC(sizeof(SlpArenaBlk));
+    if (!p || !b) {
+        if (p) free(p);
+        if (b) free(b);
+        fprintf(stderr, "Out of memory\n");
+        exit(1);
+    }
     b->ptr = p;
     slp_arena_lock();
     b->next = g_slp_arena;
@@ -176,7 +198,7 @@ static void* slp_realloc(void* old_ptr, size_t new_sz) {
     SlpArenaBlk* cur = g_slp_arena;
     while (cur) {
         if (cur->ptr == old_ptr) {
-            void* np = realloc(old_ptr, sz);
+            void* np = SLP_REALLOC(old_ptr, sz);
             if (!np) { slp_arena_unlock(); fprintf(stderr, "Out of memory\n"); exit(1); }
             cur->ptr = np;
             slp_arena_unlock();
@@ -185,8 +207,8 @@ static void* slp_realloc(void* old_ptr, size_t new_sz) {
         cur = cur->next;
     }
     slp_arena_unlock();
-    void* np = realloc(old_ptr, sz);
-    SlpArenaBlk* b = (SlpArenaBlk*)malloc(sizeof(SlpArenaBlk));
+    void* np = SLP_REALLOC(old_ptr, sz);
+    SlpArenaBlk* b = (SlpArenaBlk*)SLP_MALLOC(sizeof(SlpArenaBlk));
     if (!np || !b) { fprintf(stderr, "Out of memory\n"); exit(1); }
     b->ptr = np;
     slp_arena_lock();
@@ -232,6 +254,30 @@ static SlpVal slp_map(void) {
     v.kind = SLP_MAP;
     v.as.map = (SlpMap*)slp_alloc(sizeof(SlpMap));
     return v;
+}
+
+static SlpVal slp_closure(void* fn, SlpVal env_map) {
+    SlpVal v;
+    v.kind = SLP_CLOSURE;
+    v.as.closure = (SlpClosure*)slp_alloc(sizeof(SlpClosure));
+    v.as.closure->fn = fn;
+    v.as.closure->env = env_map.kind == SLP_MAP ? env_map.as.map : NULL;
+    return v;
+}
+
+static SlpVal slp_call_closure(SlpVal cl, int argc, SlpVal a0, SlpVal a1, SlpVal a2) {
+    if (cl.kind != SLP_CLOSURE || !cl.as.closure) {
+        return slp_throw(slp_str("Value is not a closure"));
+    }
+    SlpVal env_v;
+    env_v.kind = SLP_MAP;
+    env_v.as.map = cl.as.closure->env;
+    void* f = cl.as.closure->fn;
+    if (argc == 0) return ((SlpVal(*)(SlpVal))f)(env_v);
+    if (argc == 1) return ((SlpVal(*)(SlpVal, SlpVal))f)(env_v, a0);
+    if (argc == 2) return ((SlpVal(*)(SlpVal, SlpVal, SlpVal))f)(env_v, a0, a1);
+    if (argc == 3) return ((SlpVal(*)(SlpVal, SlpVal, SlpVal, SlpVal))f)(env_v, a0, a1, a2);
+    return slp_throw(slp_str("Closure call exceeds 3 arguments"));
 }
 
 static int slp_truthy(SlpVal v) {
@@ -579,6 +625,35 @@ static SlpVal slp_reduce_fn(SlpVal l, SlpVal init, SlpVal (*f)(SlpVal, SlpVal)) 
     SlpVal acc = init;
     if (l.kind == SLP_LIST) {
         for (size_t i = 0; i < l.as.list->len; i++) acc = f(acc, l.as.list->items[i]);
+    }
+    return acc;
+}
+
+static SlpVal slp_map_val(SlpVal l, SlpVal f) {
+    SlpVal out = slp_list();
+    if (l.kind == SLP_LIST) {
+        for (size_t i = 0; i < l.as.list->len; i++)
+            slp_push(out, slp_call_closure(f, 1, l.as.list->items[i], slp_null(), slp_null()));
+    }
+    return out;
+}
+
+static SlpVal slp_filter_val(SlpVal l, SlpVal f) {
+    SlpVal out = slp_list();
+    if (l.kind == SLP_LIST) {
+        for (size_t i = 0; i < l.as.list->len; i++) {
+            SlpVal item = l.as.list->items[i];
+            if (slp_truthy(slp_call_closure(f, 1, item, slp_null(), slp_null()))) slp_push(out, item);
+        }
+    }
+    return out;
+}
+
+static SlpVal slp_reduce_val(SlpVal l, SlpVal init, SlpVal f) {
+    SlpVal acc = init;
+    if (l.kind == SLP_LIST) {
+        for (size_t i = 0; i < l.as.list->len; i++)
+            acc = slp_call_closure(f, 2, acc, l.as.list->items[i], slp_null());
     }
     return acc;
 }

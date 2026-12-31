@@ -447,20 +447,35 @@ fn gen_primary(st, pre):
                 adv(st)
                 return emit_call(v, args)
             if (v == "map" or v == "filter") and peek_k(st) != "EOF":
-                push(args, gen_expr(st, pre))
+                let list_e = gen_expr(st, pre)
                 if peek_k(st) == "OP" and peek_v(st) == ",":
                     adv(st)
+                if (peek_k(st) == "KW" and peek_v(st) == "fn") or (peek_k(st) == "ID" and has(st["cur_locals"], peek_v(st))):
+                    let cb_e = gen_expr(st, pre)
+                    if peek_k(st) == "OP" and peek_v(st) == ")":
+                        adv(st)
+                    if v == "map":
+                        return "slp_map_val(" + list_e + ", " + cb_e + ")"
+                    return "slp_filter_val(" + list_e + ", " + cb_e + ")"
+                push(args, list_e)
                 let mfn = adv(st)[1]
                 push(args, "fn_" + mfn)
                 adv(st)
                 return emit_call(v, args)
             if v == "reduce" and peek_k(st) != "EOF":
-                push(args, gen_expr(st, pre))
+                let list_e = gen_expr(st, pre)
                 if peek_k(st) == "OP" and peek_v(st) == ",":
                     adv(st)
-                push(args, gen_expr(st, pre))
+                let init_e = gen_expr(st, pre)
                 if peek_k(st) == "OP" and peek_v(st) == ",":
                     adv(st)
+                if (peek_k(st) == "KW" and peek_v(st) == "fn") or (peek_k(st) == "ID" and has(st["cur_locals"], peek_v(st))):
+                    let cb_e = gen_expr(st, pre)
+                    if peek_k(st) == "OP" and peek_v(st) == ")":
+                        adv(st)
+                    return "slp_reduce_val(" + list_e + ", " + init_e + ", " + cb_e + ")"
+                push(args, list_e)
+                push(args, init_e)
                 let rfn = adv(st)[1]
                 push(args, "fn_" + rfn)
                 adv(st)
@@ -470,6 +485,17 @@ fn gen_primary(st, pre):
                 if peek_k(st) == "OP" and peek_v(st) == ",":
                     adv(st)
             adv(st)
+            if has(st["cur_locals"], v):
+                let ca0 = "slp_null()"
+                let ca1 = "slp_null()"
+                let ca2 = "slp_null()"
+                if len(args) > 0:
+                    ca0 = args[0]
+                if len(args) > 1:
+                    ca1 = args[1]
+                if len(args) > 2:
+                    ca2 = args[2]
+                return "slp_call_closure(v_" + v + ", " + str(len(args)) + ", " + ca0 + ", " + ca1 + ", " + ca2 + ")"
             if has(st["structs"], v):
                 let sfields = st["structs"][v]
                 let stmp = next_tmp(st)
@@ -509,6 +535,62 @@ fn gen_primary(st, pre):
             push(pre, "slp_set(" + etmp + ", slp_str(\"_fields\"), " + ftmp + ");")
             return etmp
         return "v_" + v
+    if k == "KW" and v == "fn" and peek_k(st) == "OP" and peek_v(st) == "(":
+        adv(st)
+        let cparams = []
+        let cparam_set = {}
+        while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
+            let cp = adv(st)[1]
+            if peek_k(st) == "OP" and peek_v(st) == ":":
+                adv(st)
+                adv(st)
+            push(cparams, cp)
+            cparam_set[cp] = true
+            if peek_k(st) == "OP" and peek_v(st) == ",":
+                adv(st)
+        if peek_k(st) == "OP" and peek_v(st) == ")":
+            adv(st)
+        if peek_k(st) == "OP" and peek_v(st) == "=>":
+            adv(st)
+        let cl_id = next_tmp(st)
+        let cl_name = "fn__cl" + cl_id
+        let outer_l = st["cur_locals"]
+        let caps = []
+        let cl_locals = {}
+        for ok in keys(outer_l):
+            if not has(cparam_set, ok):
+                push(caps, ok)
+                cl_locals[ok] = true
+        for cp in cparams:
+            cl_locals[cp] = true
+        let saved_cl_l = st["cur_locals"]
+        let saved_vt_l = st["var_types"]
+        let saved_te_l = st["try_envs"]
+        st["cur_locals"] = cl_locals
+        st["var_types"] = {}
+        st["try_envs"] = []
+        let cl_pre = []
+        let cl_expr = gen_expr(st, cl_pre)
+        st["cur_locals"] = saved_cl_l
+        st["var_types"] = saved_vt_l
+        st["try_envs"] = saved_te_l
+        let sig_p = ["SlpVal _env"]
+        for cp in cparams:
+            push(sig_p, "SlpVal v_" + cp)
+        let csig = "static SlpVal " + cl_name + "(" + join_list(sig_p, ", ") + ")"
+        push(st["protos"], csig + ";")
+        push(st["fns"], csig + " {")
+        for ck in caps:
+            push(st["fns"], "    SlpVal v_" + ck + " = slp_get(_env, slp_str(" + c_escape(ck) + "));")
+        for cp_line in cl_pre:
+            push(st["fns"], "    " + cp_line)
+        push(st["fns"], "    return " + cl_expr + ";")
+        push(st["fns"], "}")
+        let env_tmp = next_tmp(st)
+        push(pre, "SlpVal " + env_tmp + " = slp_map();")
+        for ck in caps:
+            push(pre, "slp_set(" + env_tmp + ", slp_str(" + c_escape(ck) + "), v_" + ck + ");")
+        return "slp_closure((void*)" + cl_name + ", " + env_tmp + ")"
     if k == "OP" and v == "[":
         let tmp = next_tmp(st)
         push(pre, "SlpVal " + tmp + " = slp_list();")
@@ -537,6 +619,49 @@ fn gen_primary(st, pre):
         return "(" + inner + ")"
     return "slp_null()"
 
+fn parse_pat(st):
+    let pname = adv(st)[1]
+    let pargs = []
+    if peek_k(st) == "OP" and peek_v(st) == "(":
+        adv(st)
+        while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
+            push(pargs, parse_pat(st))
+            if peek_k(st) == "OP" and peek_v(st) == ",":
+                adv(st)
+        if peek_k(st) == "OP" and peek_v(st) == ")":
+            adv(st)
+    return {"name": pname, "args": pargs}
+
+fn gen_pat_check(st, pat, val_expr, binds_out, locals):
+    let pname = pat["name"]
+    let pargs = pat["args"]
+    if pname == "_":
+        return "1"
+    if len(pargs) > 0:
+        if not has(st["enums"], pname):
+            print("[Shilp-C Error] Unknown enum variant in match pattern:", pname)
+            exit(1)
+        if str(len(pargs)) != st["enums"][pname][1]:
+            print("[Shilp-C Error] Match arm arity mismatch:", pname, "expects", st["enums"][pname][1], "got", str(len(pargs)))
+            exit(1)
+        let cond = "slp_truthy(slp_eq(slp_get(" + val_expr + ", slp_str(\"_tag\")), slp_str(" + c_escape(pname) + ")))"
+        let fi = 0
+        while fi < len(pargs):
+            let sub_v = "slp_get(slp_get(" + val_expr + ", slp_str(\"_fields\")), slp_num(" + str(fi) + "))"
+            let sub_c = gen_pat_check(st, pargs[fi], sub_v, binds_out, locals)
+            if sub_c != "1":
+                cond = cond + " && (" + sub_c + ")"
+            fi = fi + 1
+        return cond
+    if has(st["enums"], pname) and st["enums"][pname][1] == "0":
+        return "slp_truthy(slp_eq(slp_get(" + val_expr + ", slp_str(\"_tag\")), slp_str(" + c_escape(pname) + ")))"
+    if has(st["enums"], pname):
+        print("[Shilp-C Error] Match arm arity mismatch:", pname, "expects", st["enums"][pname][1], "got 0")
+        exit(1)
+    locals[pname] = true
+    push(binds_out, "v_" + pname + " = " + val_expr + ";")
+    return "1"
+
 fn gen_block(st, locals, ind):
     adv(st)
     adv(st)
@@ -554,8 +679,38 @@ fn gen_stmt(st, locals, out, ind):
     let k = peek_k(st)
     let v = peek_v(st)
     if k == "KW" and v == "trait":
-        print("[Shilp-C Error] Unsupported construct in Shilp-C backend:", v)
-        exit(1)
+        adv(st)
+        let trname = adv(st)[1]
+        adv(st)
+        adv(st)
+        skip_nl(st)
+        adv(st)
+        let reqs = []
+        while peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
+            if peek_k(st) == "KW" and peek_v(st) == "fn":
+                adv(st)
+                let rm = adv(st)[1]
+                adv(st)
+                let rar = 0
+                while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
+                    adv(st)
+                    if peek_k(st) == "OP" and peek_v(st) == ":":
+                        adv(st)
+                        adv(st)
+                    rar = rar + 1
+                    if peek_k(st) == "OP" and peek_v(st) == ",":
+                        adv(st)
+                if peek_k(st) == "OP" and peek_v(st) == ")":
+                    adv(st)
+                push(reqs, rm + ":" + str(rar))
+                while peek_k(st) != "NL" and peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
+                    adv(st)
+            skip_nl(st)
+        if peek_k(st) == "DEDENT":
+            adv(st)
+        let trs = st["traits"]
+        trs[trname] = reqs
+        return
     if k == "KW" and v == "enum":
         adv(st)
         let ename = adv(st)[1]
@@ -594,11 +749,7 @@ fn gen_stmt(st, locals, out, ind):
         for p in pre:
             push(out, ind + p)
         let mtmp = next_tmp(st)
-        let ttmp = next_tmp(st)
-        let ftmp = next_tmp(st)
         push(out, ind + "SlpVal " + mtmp + " = " + scrut + ";")
-        push(out, ind + "SlpVal " + ttmp + " = slp_get(" + mtmp + ", slp_str(\"_tag\"));")
-        push(out, ind + "SlpVal " + ftmp + " = slp_get(" + mtmp + ", slp_str(\"_fields\"));")
         adv(st)
         adv(st)
         skip_nl(st)
@@ -606,23 +757,12 @@ fn gen_stmt(st, locals, out, ind):
         let arm_idx = 0
         let has_wild = false
         while peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
-            let pat = adv(st)[1]
-            let binds = []
-            if peek_k(st) == "OP" and peek_v(st) == "(":
-                adv(st)
-                while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
-                    push(binds, adv(st)[1])
-                    if peek_k(st) == "OP" and peek_v(st) == ",":
-                        adv(st)
-                if peek_k(st) == "OP" and peek_v(st) == ")":
-                    adv(st)
+            let pat_node = parse_pat(st)
             if peek_k(st) == "OP" and peek_v(st) == "=>":
                 adv(st)
-            if pat != "_" and has(st["enums"], pat):
-                if str(len(binds)) != st["enums"][pat][1]:
-                    print("[Shilp-C Error] Match arm arity mismatch:", pat, "expects", st["enums"][pat][1], "got", str(len(binds)))
-                    exit(1)
-            if pat == "_":
+            let pbinds = []
+            let pcond = gen_pat_check(st, pat_node, mtmp, pbinds, locals)
+            if pat_node["name"] == "_":
                 has_wild = true
                 if arm_idx == 0:
                     push(out, ind + "if (1) {")
@@ -630,15 +770,11 @@ fn gen_stmt(st, locals, out, ind):
                     push(out, ind + "} else {")
             else:
                 if arm_idx == 0:
-                    push(out, ind + "if (slp_truthy(slp_eq(" + ttmp + ", slp_str(" + c_escape(pat) + ")))) {")
+                    push(out, ind + "if (" + pcond + ") {")
                 else:
-                    push(out, ind + "} else if (slp_truthy(slp_eq(" + ttmp + ", slp_str(" + c_escape(pat) + ")))) {")
-            let bi = 0
-            while bi < len(binds):
-                let bname = binds[bi]
-                locals[bname] = true
-                push(out, ind + "    v_" + bname + " = slp_get(" + ftmp + ", slp_num(" + str(bi) + "));")
-                bi = bi + 1
+                    push(out, ind + "} else if (" + pcond + ") {")
+            for pb in pbinds:
+                push(out, ind + "    " + pb)
             if peek_k(st) == "NL":
                 adv(st)
                 skip_nl(st)
@@ -717,7 +853,7 @@ fn gen_stmt(st, locals, out, ind):
         inc[upath] = true
         let usrc = read_file(upath)
         let utoks = lex(usrc)
-        let sub_st = {"toks": utoks, "pos": 0, "protos": st["protos"], "fns": st["fns"], "methods": st["methods"], "included": inc, "structs": st["structs"], "enums": st["enums"], "derives": st["derives"], "var_types": st["var_types"], "cur_locals": locals, "try_envs": st["try_envs"], "last_ctor": "", "last_struct": st["last_struct"], "tmp": st["tmp"]}
+        let sub_st = {"toks": utoks, "pos": 0, "protos": st["protos"], "fns": st["fns"], "methods": st["methods"], "included": inc, "structs": st["structs"], "enums": st["enums"], "traits": st["traits"], "derives": st["derives"], "var_types": st["var_types"], "cur_locals": locals, "try_envs": st["try_envs"], "last_ctor": "", "last_struct": st["last_struct"], "tmp": st["tmp"]}
         skip_nl(sub_st)
         while peek_k(sub_st) != "EOF":
             gen_stmt(sub_st, locals, out, ind)
@@ -829,11 +965,18 @@ fn gen_stmt(st, locals, out, ind):
         return
     if k == "KW" and v == "impl":
         adv(st)
-        let tname = adv(st)[1]
+        let first_id = adv(st)[1]
+        let tr_opt = ""
+        let tname = first_id
+        if peek_k(st) == "KW" and peek_v(st) == "for":
+            adv(st)
+            tr_opt = first_id
+            tname = adv(st)[1]
         adv(st)
         adv(st)
         skip_nl(st)
         adv(st)
+        let impl_seen = {}
         while peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
             if peek_k(st) == "KW" and peek_v(st) == "fn":
                 adv(st)
@@ -844,12 +987,20 @@ fn gen_stmt(st, locals, out, ind):
                 let fn_locals = {}
                 while not (peek_k(st) == "OP" and peek_v(st) == ")") and peek_k(st) != "EOF":
                     let pn = adv(st)[1]
+                    if peek_k(st) == "OP" and peek_v(st) == ":":
+                        adv(st)
+                        adv(st)
                     push(params, pn)
                     param_set[pn] = true
                     fn_locals[pn] = true
                     if peek_k(st) == "OP" and peek_v(st) == ",":
                         adv(st)
                 adv(st)
+                if peek_k(st) == "OP" and peek_v(st) == "-":
+                    adv(st)
+                    adv(st)
+                    adv(st)
+                impl_seen[mname + ":" + str(len(params))] = true
                 let sig_args = []
                 for pn in params:
                     push(sig_args, "SlpVal v_" + pn)
@@ -871,6 +1022,14 @@ fn gen_stmt(st, locals, out, ind):
             skip_nl(st)
         if peek_k(st) == "DEDENT":
             adv(st)
+        if tr_opt != "":
+            if not has(st["traits"], tr_opt):
+                print("[Shilp-C Error] Unknown trait:", tr_opt)
+                exit(1)
+            for req in st["traits"][tr_opt]:
+                if not has(impl_seen, req):
+                    print("[Shilp-C Error] Impl", tname, "for", tr_opt, "missing required method:", req)
+                    exit(1)
         return
     if k == "KW" and v == "let":
         adv(st)
@@ -1150,7 +1309,7 @@ fn compile_to_c(in_path, out_path):
     let toks = lex(src)
     let main_lines = []
     let main_locals = {}
-    let st = {"toks": toks, "pos": 0, "protos": [], "fns": [], "methods": [], "included": {}, "structs": {}, "enums": {}, "derives": {}, "var_types": {}, "cur_locals": main_locals, "try_envs": [], "last_ctor": "", "last_struct": "", "tmp": 0}
+    let st = {"toks": toks, "pos": 0, "protos": [], "fns": [], "methods": [], "included": {}, "structs": {}, "enums": {}, "traits": {}, "derives": {}, "var_types": {}, "cur_locals": main_locals, "try_envs": [], "last_ctor": "", "last_struct": "", "tmp": 0}
     skip_nl(st)
     while peek_k(st) != "EOF":
         gen_stmt(st, main_locals, main_lines, "    ")

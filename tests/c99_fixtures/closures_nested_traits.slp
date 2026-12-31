@@ -1,0 +1,39 @@
+trait Area:
+    fn area(self) -> Num
+
+struct Rect(w: Num, h: Num)
+
+impl Area for Rect:
+    fn area(self) -> Num:
+        return self.w * self.h
+
+enum Inner:
+    Val(n: Num)
+    EmptyI
+
+enum Outer:
+    Wrap(x: Inner)
+    EmptyO
+
+fn eval_outer(o):
+    match o:
+        Wrap(Val(n)) => return n * 10
+        Wrap(EmptyI) => return -1
+        EmptyO => return 0
+
+let k = 3
+let scale = fn(x) => x * k
+print("CL_CALL", scale(7))
+
+let nums = [1, 2, 3, 4, 5]
+let mapped = map(nums, fn(x) => x * k)
+let filt = filter(mapped, fn(x) => x > 6)
+let total = reduce(filt, 0, fn(acc, x) => acc + x)
+print("CL_HOF", mapped[0], len(filt), total)
+
+let r = Rect(4, 5)
+print("TRAIT", r.area())
+
+print("NESTED_VAL", eval_outer(Wrap(Val(4))))
+print("NESTED_EMPTY", eval_outer(Wrap(EmptyI)))
+print("NESTED_NONE", eval_outer(EmptyO))
