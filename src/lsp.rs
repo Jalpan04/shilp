@@ -1,5 +1,5 @@
 use crate::lexer::{lex, offset_to_line_col};
-use crate::typecheck::check_program;
+use crate::typecheck::check_program_diag;
 use crate::vm::Parser;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -49,6 +49,17 @@ fn parse_line_col_from_err(err: &str) -> (u32, u32) {
     (0, 0)
 }
 
+fn line_col_to_offset(text: &str, line0: usize, col0: usize) -> usize {
+    let mut offset = 0usize;
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx == line0 {
+            return (offset + col0).min(text.len());
+        }
+        offset += line.len() + 1;
+    }
+    text.len()
+}
+
 fn analyze(uri: &str, text: &str) -> (Vec<Value>, HashMap<(usize, usize), String>) {
     let mut diags = Vec::new();
     let mut hovers = HashMap::new();
@@ -85,20 +96,22 @@ fn analyze(uri: &str, text: &str) -> (Vec<Value>, HashMap<(usize, usize), String
             return (diags, hovers);
         }
     };
-    match check_program(&stmts, uri, text) {
+    match check_program_diag(&stmts, uri, text) {
         Ok(map) => {
             hovers = map;
         }
-        Err(msg) => {
-            let (l, c) = parse_line_col_from_err(&msg);
+        Err(diag) => {
+            let (sl, sc) = offset_to_line_col(text, diag.span.start);
+            let (el, ec) = offset_to_line_col(text, diag.span.end.max(diag.span.start + 1));
             diags.push(json!({
                 "range": {
-                    "start": { "line": l, "character": c },
-                    "end": { "line": l, "character": c + 1 }
+                    "start": { "line": sl.saturating_sub(1), "character": sc.saturating_sub(1) },
+                    "end": { "line": el.saturating_sub(1), "character": ec.saturating_sub(1) }
                 },
                 "severity": 1,
                 "source": "shilp-typecheck",
-                "message": msg
+                "code": diag.code,
+                "message": diag.message
             }));
         }
     }
@@ -178,14 +191,14 @@ pub fn run_lsp() {
             "textDocument/hover" => {
                 if let Some(id) = id {
                     let uri = msg.pointer("/params/textDocument/uri").and_then(|v| v.as_str()).unwrap_or("");
-                    let line = msg.pointer("/params/position/line").and_then(|v| v.as_u64()).unwrap_or(0) as usize + 1;
-                    let col = msg.pointer("/params/position/character").and_then(|v| v.as_u64()).unwrap_or(0) as usize + 1;
-                    let info = docs.get(uri).and_then(|(_, h)| {
-                        h.get(&(line, col)).cloned().or_else(|| {
-                            h.iter()
-                                .find(|((l, c), _)| *l == line && (*c as isize - col as isize).abs() <= 4)
-                                .map(|(_, v)| v.clone())
-                        })
+                    let line0 = msg.pointer("/params/position/line").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let col0 = msg.pointer("/params/position/character").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let info = docs.get(uri).and_then(|(text, h)| {
+                        let off = line_col_to_offset(text, line0, col0);
+                        h.iter()
+                            .filter(|((s, e), _)| off >= *s && off <= *e)
+                            .min_by_key(|((s, e), _)| e.saturating_sub(*s))
+                            .map(|(_, v)| v.clone())
                     });
                     let result = match info {
                         Some(ty) => json!({ "contents": { "kind": "markdown", "value": format!("`{}`", ty) } }),

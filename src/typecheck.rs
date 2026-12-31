@@ -74,6 +74,13 @@ fn builtin_effect(name: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Diagnostic {
+    pub code: String,
+    pub message: String,
+    pub span: Range<usize>,
+}
+
 pub struct TcCtx {
     next_var: usize,
     subs: HashMap<usize, Ty>,
@@ -87,10 +94,13 @@ pub struct TcCtx {
     fn_declared_fails: HashMap<String, HashSet<String>>,
     fn_generics: HashMap<String, Vec<usize>>,
     fn_calls: HashMap<String, HashSet<String>>,
+    fn_uncaught_calls: HashMap<String, HashSet<String>>,
     cur_effects: HashSet<String>,
     cur_fails: HashSet<String>,
     cur_calls: HashSet<String>,
+    cur_uncaught_calls: HashSet<String>,
     freed_ptrs: HashSet<String>,
+    last_diag: Option<Diagnostic>,
     file: String,
     src: String,
 }
@@ -110,10 +120,13 @@ impl TcCtx {
             fn_declared_fails: HashMap::new(),
             fn_generics: HashMap::new(),
             fn_calls: HashMap::new(),
+            fn_uncaught_calls: HashMap::new(),
             cur_effects: HashSet::new(),
             cur_fails: HashSet::new(),
             cur_calls: HashSet::new(),
+            cur_uncaught_calls: HashSet::new(),
             freed_ptrs: HashSet::new(),
+            last_diag: None,
             file: file.to_string(),
             src: src.to_string(),
         }
@@ -179,8 +192,13 @@ impl TcCtx {
         }
     }
 
-    fn err(&self, code: &str, msg: &str, span: Range<usize>) {
-        if !self.file.is_empty() && span.end <= self.src.len() {
+    fn err(&mut self, code: &str, msg: &str, span: Range<usize>) {
+        self.last_diag = Some(Diagnostic {
+            code: code.to_string(),
+            message: msg.to_string(),
+            span: span.clone(),
+        });
+        if !self.file.is_empty() && !self.file.starts_with("file:") && span.end <= self.src.len() {
             Report::build(ReportKind::Error, (&self.file, span.clone()))
                 .with_code(code)
                 .with_message(msg)
@@ -418,6 +436,9 @@ impl TcCtx {
                         _ => Ty::Json,
                     },
                     Ty::Struct(sname) => {
+                        let mkey = format!("{}::{}", sname, method);
+                        self.cur_calls.insert(mkey.clone());
+                        self.cur_uncaught_calls.insert(mkey);
                         if let Some((ps, ret)) = self.methods.get(&(sname.clone(), method.clone())).cloned() {
                             if ps.len() != arg_tys.len() + 1 {
                                 let msg = format!(
@@ -489,6 +510,14 @@ impl TcCtx {
                         }
                     }
                     "-" | "*" | "/" | "%" => {
+                        if matches!(self.resolve(&lt), Ty::Any) || matches!(self.resolve(&rt), Ty::Any) {
+                            let msg = format!(
+                                "Operator '{}' requires typed Num operands (cannot use untyped 'Any' from heterogeneous Map)",
+                                op
+                            );
+                            self.err("type.any_arith", &msg, sp.clone());
+                            return Err(msg);
+                        }
                         self.unify(&lt, &Ty::Num, l.span())?;
                         self.unify(&rt, &Ty::Num, r.span())?;
                         Ty::Num
@@ -509,12 +538,14 @@ impl TcCtx {
                         }
                         self.freed_ptrs.insert(pname.clone());
                     }
-                } else if name.starts_with("ptr_read_") || name.starts_with("ptr_write_") {
-                    if let Some(VmExpr::Ident(pname, psp)) = args.first() {
-                        if self.freed_ptrs.contains(pname) {
-                            let msg = format!("Use after ptr_free detected on pointer '{}'", pname);
-                            self.err("mem.use_after_free", &msg, psp.clone());
-                            return Err(msg);
+                } else {
+                    for a in args {
+                        if let VmExpr::Ident(pname, psp) = a {
+                            if self.freed_ptrs.contains(pname) {
+                                let msg = format!("Use after ptr_free detected on pointer '{}'", pname);
+                                self.err("mem.use_after_free", &msg, psp.clone());
+                                return Err(msg);
+                            }
                         }
                     }
                 }
@@ -553,6 +584,7 @@ impl TcCtx {
                 }
                 if let Some((ps, ret)) = self.fns.get(name).cloned() {
                     self.cur_calls.insert(name.clone());
+                    self.cur_uncaught_calls.insert(name.clone());
                     if let Some(df) = self.fn_declared_fails.get(name) {
                         for e in df { self.cur_fails.insert(e.clone()); }
                     }
@@ -879,35 +911,69 @@ impl TcCtx {
                 }
                 VmStmt::If(cond, tb, eb, _) => {
                     self.check_expr(cond, env)?;
+                    let base_freed = self.freed_ptrs.clone();
                     let mut t_env = env.clone();
+                    self.freed_ptrs = base_freed.clone();
                     self.check_block(tb, &mut t_env, ret_ty, in_loop)?;
+                    let t_freed = self.freed_ptrs.clone();
                     let mut e_env = env.clone();
+                    self.freed_ptrs = base_freed;
                     self.check_block(eb, &mut e_env, ret_ty, in_loop)?;
-                    // Propagate shared variable bindings assigned in branches
+                    let e_freed = self.freed_ptrs.clone();
+                    // Union freed pointers conservatively across branches
+                    self.freed_ptrs = t_freed.union(&e_freed).cloned().collect();
+                    // Propagate shared variable bindings updated in either branch
                     for (k, v) in t_env {
                         if env.contains_key(&k) {
                             env.insert(k, v);
                         }
                     }
+                    for (k, v) in e_env {
+                        if env.contains_key(&k) && !matches!(self.resolve(&env[&k]), Ty::Var(_)) {
+                            let _ = self.unify(&env[&k].clone(), &v, cond.span());
+                        } else if env.contains_key(&k) {
+                            env.insert(k, v);
+                        }
+                    }
                 }
-                VmStmt::While(cond, body, _) => {
+                VmStmt::While(cond, body, sp) => {
                     self.check_expr(cond, env)?;
+                    let pre_freed = self.freed_ptrs.clone();
                     let mut b_env = env.clone();
                     self.check_block(body, &mut b_env, ret_ty, in_loop + 1)?;
+                    let newly_freed: Vec<String> = self.freed_ptrs.difference(&pre_freed).cloned().collect();
+                    for fp in newly_freed {
+                        if env.contains_key(&fp) {
+                            let msg = format!("Potential double free on pointer '{}' inside loop", fp);
+                            self.err("mem.loop_double_free", &msg, sp.clone());
+                            return Err(msg);
+                        }
+                    }
                 }
                 VmStmt::For(var, iter, body, sp) => {
                     let it_ty = self.check_expr(iter, env)?;
                     let elem = self.fresh();
                     self.unify(&it_ty, &Ty::List(Box::new(elem.clone())), sp.clone())?;
+                    let pre_freed = self.freed_ptrs.clone();
                     let mut b_env = env.clone();
                     b_env.insert(var.clone(), self.resolve(&elem));
                     self.check_block(body, &mut b_env, ret_ty, in_loop + 1)?;
+                    let newly_freed: Vec<String> = self.freed_ptrs.difference(&pre_freed).cloned().collect();
+                    for fp in newly_freed {
+                        if env.contains_key(&fp) {
+                            let msg = format!("Potential double free on pointer '{}' inside loop", fp);
+                            self.err("mem.loop_double_free", &msg, sp.clone());
+                            return Err(msg);
+                        }
+                    }
                 }
                 VmStmt::TryCatch(tb, err_var, cb, _) => {
                     let saved_fails = self.cur_fails.clone();
+                    let saved_uncaught = self.cur_uncaught_calls.clone();
                     let mut t_env = env.clone();
                     self.check_block(tb, &mut t_env, ret_ty, in_loop)?;
                     self.cur_fails = saved_fails;
+                    self.cur_uncaught_calls = saved_uncaught;
                     let mut c_env = env.clone();
                     c_env.insert(err_var.clone(), Ty::Str);
                     self.check_block(cb, &mut c_env, ret_ty, in_loop)?;
@@ -933,7 +999,22 @@ impl TcCtx {
 
 /// Runs strict Hindley-Milner + dimensional type inference over all functions, structs, traits, and statements.
 pub fn check_program(stmts: &[VmStmt], file: &str, src: &str) -> Result<HashMap<(usize, usize), String>, String> {
+    check_program_diag(stmts, file, src).map_err(|d| d.message)
+}
+
+pub fn check_program_diag(stmts: &[VmStmt], file: &str, src: &str) -> Result<HashMap<(usize, usize), String>, Diagnostic> {
     let mut ctx = TcCtx::new(file, src);
+    match check_program_inner(&mut ctx, stmts) {
+        Ok(()) => Ok(ctx.span_types),
+        Err(msg) => Err(ctx.last_diag.unwrap_or(Diagnostic {
+            code: "type.error".into(),
+            message: msg,
+            span: 0..0,
+        })),
+    }
+}
+
+fn check_program_inner(ctx: &mut TcCtx, stmts: &[VmStmt]) -> Result<(), String> {
     let mut fns_to_check = Vec::new();
     let mut methods_to_check = Vec::new();
 
@@ -1043,6 +1124,7 @@ pub fn check_program(stmts: &[VmStmt], file: &str, src: &str) -> Result<HashMap<
         ctx.cur_effects.clear();
         ctx.cur_fails.clear();
         ctx.cur_calls.clear();
+        ctx.cur_uncaught_calls.clear();
         ctx.freed_ptrs.clear();
         for req_e in &meta.requires {
             let t = ctx.check_expr(req_e, &mut env)?;
@@ -1060,6 +1142,7 @@ pub fn check_program(stmts: &[VmStmt], file: &str, src: &str) -> Result<HashMap<
         ctx.fn_effects.insert(name.clone(), ctx.cur_effects.clone());
         ctx.fn_fails.insert(name.clone(), ctx.cur_fails.clone());
         ctx.fn_calls.insert(name.clone(), ctx.cur_calls.clone());
+        ctx.fn_uncaught_calls.insert(name.clone(), ctx.cur_uncaught_calls.clone());
         if let Some(needs) = meta.needs {
             let allowed: HashSet<String> = needs.into_iter().collect();
             declared_needs.push((name.clone(), allowed, sp.clone()));
@@ -1070,7 +1153,25 @@ pub fn check_program(stmts: &[VmStmt], file: &str, src: &str) -> Result<HashMap<
         }
     }
 
-    // Transitive effect & failure propagation across user function call graph
+    for (sname, mname, params, ps, rt, body) in methods_to_check {
+        let mut env = HashMap::new();
+        for ((pnm, _), pt) in params.iter().zip(ps.iter()) {
+            env.insert(pnm.clone(), pt.clone());
+        }
+        ctx.cur_effects.clear();
+        ctx.cur_fails.clear();
+        ctx.cur_calls.clear();
+        ctx.cur_uncaught_calls.clear();
+        ctx.freed_ptrs.clear();
+        ctx.check_block(&body, &mut env, Some(&rt), 0)?;
+        let mkey = format!("{}::{}", sname, mname);
+        ctx.fn_effects.insert(mkey.clone(), ctx.cur_effects.clone());
+        ctx.fn_fails.insert(mkey.clone(), ctx.cur_fails.clone());
+        ctx.fn_calls.insert(mkey.clone(), ctx.cur_calls.clone());
+        ctx.fn_uncaught_calls.insert(mkey, ctx.cur_uncaught_calls.clone());
+    }
+
+    // Transitive effect (all calls) & failure (uncaught calls only) propagation
     let mut changed = true;
     while changed {
         changed = false;
@@ -1086,6 +1187,9 @@ pub fn check_program(stmts: &[VmStmt], file: &str, src: &str) -> Result<HashMap<
                         }
                     }
                 }
+            }
+            let ucallees: Vec<String> = ctx.fn_uncaught_calls.get(&f).cloned().unwrap_or_default().into_iter().collect();
+            for c in ucallees {
                 if let Some(cfails) = ctx.fn_fails.get(&c).cloned() {
                     let ff = ctx.fn_fails.entry(f.clone()).or_default();
                     for er in cfails {
@@ -1130,19 +1234,10 @@ pub fn check_program(stmts: &[VmStmt], file: &str, src: &str) -> Result<HashMap<
         }
     }
 
-    for (_sname, _mname, params, ps, rt, body) in methods_to_check {
-        let mut env = HashMap::new();
-        for ((pnm, _), pt) in params.iter().zip(ps.iter()) {
-            env.insert(pnm.clone(), pt.clone());
-        }
-        ctx.freed_ptrs.clear();
-        ctx.check_block(&body, &mut env, Some(&rt), 0)?;
-    }
-
     // Pass 3: Check top-level script body
     ctx.freed_ptrs.clear();
     let mut top_env = HashMap::new();
     ctx.check_block(stmts, &mut top_env, None, 0)?;
 
-    Ok(ctx.span_types)
+    Ok(())
 }
