@@ -9,12 +9,12 @@ Shilp is a programming language, compiler, and computational BIM toolkit written
 - **Physical Units & Dimensional Type Checking:** Native unit literals (`mm`, `cm`, `m`, `ft`, `in`, `m2`, `sqft`, `m3`, `deg`, `kN`, `kNm`, `kg`, `t`, `C`, `K`, `kWh`, `kW`, `INR`, `USD`) with compile-time dimensional arithmetic checks.
 - **Executable Building Codes & Solver:** `rule` and `waive` checks (`codes/india/nbc.slp`), Kahn topological layout solver, inequality validation (`min_area`, `max_aspect_ratio`), and envelope auto-packing (`src/solver.rs`).
 - **CSG Openings & Multi-Format Exports:**
-  - Arc-length curved/diagonal wall opening subtraction (`src/csg.rs`)
+  - Arc-length curved/diagonal wall opening subtraction (`src/csg.rs` library primitive; ready for DSL syntax wiring)
   - 2D SVG plans, elevations, sections, and sheet layouts
-  - Annotated A2 landscape PDF 1.4 drawing sheets (`src/export_pdf.rs`)
-  - OpenBIM IFC 4.3 with `IFCPROPERTYSET`, `IFCMATERIALLAYERSET`, `IFCOPENINGELEMENT`, and `IFCRELFILLSELEMENT` (`src/export_ifc.rs`)
+  - Multi-page A2 landscape PDF 1.4 drawing sets — one sheet per level (`src/export_pdf.rs`)
+  - OpenBIM IFC 4.3 with `IFCPROPERTYSET`, `IFCMATERIALLAYERSET`, `IFCOPENINGELEMENT`, `IFCRELVOIDSELEMENT`, and `IFCRELFILLSELEMENT` (`src/export_ifc.rs`)
   - CAD DXF (`src/export_dxf.rs`), 3D OBJ/glTF/STL meshes, and CSV schedules/BOQs
-- **Importers:** GeoJSON plot boundaries, IFC STEP models (`shilp import-ifc`), and ASCII DXF lines (`shilp import-dxf`).
+- **Importers:** GeoJSON plot boundaries, IFC STEP models with placement/profile parsing (`shilp import-ifc`), and ASCII DXF `LINE` + `LWPOLYLINE` entities (`shilp import-dxf`).
 - **Interactive Visualization:** `viewer.html` (2D SVG, Elevation, Section, 3D OBJ orbit view) and `shilp studio`.
 
 ### General-Purpose Language & Runtime
@@ -32,7 +32,7 @@ Shilp is a programming language, compiler, and computational BIM toolkit written
 - **Embeddable Library (`src/lib.rs`):** `check_slp_source(src)` for in-memory checking and future `wasm32` integration.
 
 ### Self-Hosted C99 Bootstrap
-- `compiler/shilp_c.slp` compiles `.slp` programs to standalone C99 against `runtime/shilp_rt.h`, supporting `struct`, `impl`, `@derive`, method syntax (`a.show()`), `requires`/`ensures`, `try`/`catch` (`setjmp`/`longjmp`), `|>`, `spawn`/`join`/`chan`/`mutex`, WinHTTP, BCrypt SHA-256, DLL FFI, Win32 2D canvas, and DirectCompute. Verified at Stage-0 -> Stage-1 -> Stage-2 fixed point (`fc /b out\shilp1.c out\shilp2.c`).
+- `compiler/shilp_c.slp` compiles `.slp` programs to standalone C99 against `runtime/shilp_rt.h` (native HTTP, threads, crypto, FFI, Win32 2D canvas, and DirectCompute require Windows/MSVC), supporting `struct`, `impl`, `@derive`, method syntax (`a.show()`), `requires`/`ensures` with pre-statements, thread-local `try`/`catch` (`setjmp`/`longjmp`), mutex-protected arena allocation, `|>`, and `spawn`/`join`/`chan`/`mutex`. Verified at Stage-0 -> Stage-1 -> Stage-2 fixed point (`fc /b out\shilp1.c out\shilp2.c`).
 
 ## CLI Commands
 
