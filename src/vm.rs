@@ -1253,18 +1253,25 @@ pub fn exec_block(
                 let v = eval_e(e, vars, env, stack)?;
                 vars.insert(n.clone(), v);
             }
-            VmStmt::IndexAssign(n, idx, e, _) => {
+            VmStmt::IndexAssign(n, idx, e, sp) => {
                 let iv = eval_e(idx, vars, env, stack)?;
                 let val = eval_e(e, vars, env, stack)?;
-                if let Some(target) = vars.get(n).cloned() {
-                    match (target, iv) {
-                        (Value::List(l), Value::Num(i)) => {
-                            let mut b = l.borrow_mut();
-                            if (i as usize) < b.len() { b[i as usize] = val; }
+                let Some(target) = vars.get(n).cloned() else {
+                    return Err(fmt_err(&format!("Undefined variable '{}'", n), sp, env, stack));
+                };
+                match (target, iv) {
+                    (Value::List(l), Value::Num(i)) => {
+                        let mut b = l.borrow_mut();
+                        let len = b.len() as i64;
+                        let mut pos = i as i64;
+                        if pos < 0 { pos += len; }
+                        if pos < 0 || pos >= len {
+                            return Err(fmt_err(&format!("List index {} out of bounds (len {})", i, len), sp, env, stack));
                         }
-                        (Value::Map(m), Value::Str(k)) => { m.borrow_mut().insert(k, val); }
-                        _ => {}
+                        b[pos as usize] = val;
                     }
+                    (Value::Map(m), Value::Str(k)) => { m.borrow_mut().insert(k, val); }
+                    _ => return Err(fmt_err("Invalid index assignment target", sp, env, stack)),
                 }
             }
             VmStmt::ExprStmt(e, _) => { eval_e(e, vars, env, stack)?; }
@@ -1369,9 +1376,9 @@ pub fn register_defs(stmts: &[VmStmt], env: &mut Env, flat_out: &mut Vec<VmStmt>
                 flat_out.push(s.clone());
             }
             VmStmt::UseMod(path, _) => {
-                let rel = format!("{}.slp", path.join("/"));
-                let dep = format!(".shilp_deps/{}/main.slp", path.join("/"));
-                let mod_file = if std::path::Path::new(&rel).exists() { rel } else { dep };
+                let Some(mod_file) = crate::pkg::resolve_module(path) else {
+                    return Err(format!("use '{}': module not found (checked local path and .shilp_deps/)", path.join(".")));
+                };
                 let msrc = fs::read_to_string(&mod_file).map_err(|e| format!("use '{}': {}", mod_file, e))?;
                 let mtoks = lex(&msrc).map_err(|(m, sp)| format!("Lex error in '{}' at {:?}: {}", mod_file, sp, m))?;
                 let mstmts = Parser::new(mtoks).parse_program()?;

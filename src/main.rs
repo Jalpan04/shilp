@@ -136,11 +136,17 @@ fn main() {
                 }
             }
             let src = fs::read_to_string(&file).unwrap_or_default();
-            // Detect general script vs architectural file
-            let is_script = src.lines().any(|l| {
-                let t = l.trim_start();
-                t.starts_with("fn ") || t.starts_with("struct ") || t.starts_with("@derive") || t.starts_with("verify ")
-            }) && !src.contains("building ");
+            // Token-aware classification (ignores comments and string literals)
+            let is_script = match lexer::lex(&src) {
+                Ok(toks) => {
+                    let has_arch = toks.iter().any(|t| matches!(
+                        t.kind,
+                        lexer::TokenKind::Building | lexer::TokenKind::Site | lexer::TokenKind::Level | lexer::TokenKind::Room | lexer::TokenKind::Rule
+                    ));
+                    !has_arch
+                }
+                Err(_) => false,
+            };
             if is_script {
                 let res = (|| -> Result<Vec<vm_ast::VmStmt>, String> {
                     let toks = lexer::lex(&src).map_err(|(m, _)| m)?;
@@ -220,6 +226,10 @@ fn main() {
             println!("  South Elevation Projected Faces    : {}", south_elev.len());
         }
         Commands::Test { file } => {
+            if let Some(h) = cache::is_cached_ok("test", &file) {
+                println!("All tests passed (cached {}).", &h[..12]);
+                return;
+            }
             let Ok(building) = compile_file(&file) else { std::process::exit(1); };
             let mut failed = 0;
             for t in &building.tests {
@@ -232,7 +242,12 @@ fn main() {
                 }
             }
             println!("{} test(s), {} failed", building.tests.len(), failed);
-            if failed > 0 { std::process::exit(1); }
+            if failed > 0 {
+                std::process::exit(1);
+            } else {
+                let hash = cache::content_hash(&file);
+                cache::mark_cached_ok("test", &hash);
+            }
         }
         Commands::Run { file, args } => {
             let handle = std::thread::Builder::new()

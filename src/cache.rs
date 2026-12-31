@@ -18,13 +18,18 @@ fn hash_file_recursive(path: &Path, hasher: &mut Sha256, visited: &mut HashSet<S
     for line in src.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("use ") {
-            let mod_name = rest.trim().trim_matches('"').replace('.', "/");
-            let local = format!("{}.slp", mod_name);
-            let dep = format!(".shilp_deps/{}/main.slp", mod_name);
-            if Path::new(&local).exists() {
-                hash_file_recursive(Path::new(&local), hasher, visited);
-            } else if Path::new(&dep).exists() {
-                hash_file_recursive(Path::new(&dep), hasher, visited);
+            let parts: Vec<String> = rest
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .split(|c| c == '.' || c == '/')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            if let Some(resolved) = crate::pkg::resolve_module(&parts) {
+                hash_file_recursive(Path::new(&resolved), hasher, visited);
             }
         }
     }

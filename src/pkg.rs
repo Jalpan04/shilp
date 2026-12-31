@@ -1,6 +1,31 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Shared canonical module resolver used by eval.rs, vm.rs, and cache.rs.
+pub fn resolve_module(path: &[String]) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let joined = path.join("/");
+    let pkg = &path[0];
+    let mut candidates = vec![
+        format!("{}.slp", joined),
+        format!(".shilp_deps/{}.slp", joined),
+        format!(".shilp_deps/{}/main.slp", joined),
+        format!(".shilp_deps/{}/lib.slp", joined),
+        format!(".shilp_deps/{}/src/lib.slp", joined),
+    ];
+    if path.len() > 1 {
+        let rest = path[1..].join("/");
+        candidates.push(format!(".shilp_deps/{}/{}.slp", pkg, rest));
+    } else {
+        candidates.push(format!(".shilp_deps/{}/main.slp", pkg));
+        candidates.push(format!(".shilp_deps/{}/lib.slp", pkg));
+        candidates.push(format!(".shilp_deps/{}/src/lib.slp", pkg));
+    }
+    candidates.into_iter().find(|p| Path::new(p).exists())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {}", dst.display(), e))?;
     for entry in fs::read_dir(src).map_err(|e| format!("read_dir {}: {}", src.display(), e))? {

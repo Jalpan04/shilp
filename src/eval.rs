@@ -58,7 +58,16 @@ pub fn eval_expr(expr: &Expr, vars: &HashMap<String, Quantity>, file: &str, src:
                     }
                 },
                 crate::vm_ast::Value::Bool(b) => Ok(Quantity { val: if b { 1.0 } else { 0.0 }, dim: Dim::Scalar }),
-                _ => Ok(Quantity { val: 0.0, dim: Dim::Scalar }),
+                other => {
+                    diag(
+                        file,
+                        src,
+                        "type.expected_number",
+                        &format!("Call '{}' returned non-numeric value '{}' (expected number or numeric JSON)", name, other.display()),
+                        span.clone(),
+                    );
+                    Err(())
+                }
             }
         }
         Expr::UnitLit { num, unit, span } => match unit.as_str() {
@@ -344,18 +353,7 @@ fn eval_call_to_val(
 }
 
 fn resolve_module_path(path: &[String]) -> Option<String> {
-    let joined = path.join("/");
-    let candidates = [
-        format!("{}.slp", joined),
-        format!(".shilp_deps/{}.slp", joined),
-        if path.len() > 1 {
-            format!(".shilp_deps/{}/{}.slp", path[0], path[1..].join("/"))
-        } else {
-            format!(".shilp_deps/{}/src/lib.slp", path[0])
-        },
-        format!(".shilp_deps/{}/src/lib.slp", path[0]),
-    ];
-    candidates.into_iter().find(|p| std::path::Path::new(p).exists())
+    crate::pkg::resolve_module(path)
 }
 
 fn eval_stmt_list(

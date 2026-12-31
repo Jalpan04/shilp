@@ -11,6 +11,7 @@ pub mod gui_gpu;
 pub mod importers;
 pub mod lexer;
 pub mod parser;
+pub mod pkg;
 pub mod proof;
 pub mod rules;
 pub mod solver;
