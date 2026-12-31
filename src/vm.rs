@@ -750,7 +750,13 @@ fn val_to_json(v: &Value) -> serde_json::Value {
     match v {
         Value::Null | Value::Closure(_, _, _) | Value::OptionNone => serde_json::Value::Null,
         Value::Bool(b) => serde_json::Value::Bool(*b),
-        Value::Num(n) => serde_json::json!(n),
+        Value::Num(n) => {
+            if (n - n.round()).abs() < 1e-9 && n.abs() < 1e15 {
+                serde_json::json!(*n as i64)
+            } else {
+                serde_json::json!(n)
+            }
+        }
         Value::Str(s) => serde_json::Value::String(s.clone()),
         Value::Json(j) => j.clone(),
         Value::List(l) => serde_json::Value::Array(l.borrow().iter().map(val_to_json).collect()),
@@ -1202,7 +1208,155 @@ pub fn call_fn(
         }
         "mkdir" => { fs::create_dir_all(&args.first().map(|v| v.display()).unwrap_or_default()).map_err(|e| e.to_string())?; Ok(Value::Null) }
         "rm" => { let p = args.first().map(|v| v.display()).unwrap_or_default(); let _ = fs::remove_file(&p).or_else(|_| fs::remove_dir_all(&p)); Ok(Value::Null) }
-        "path_exists" => Ok(Value::Bool(std::path::Path::new(&args.first().map(|v| v.display()).unwrap_or_default()).exists())),
+        "path_exists" | "fs_exists" => Ok(Value::Bool(std::path::Path::new(&args.first().map(|v| v.display()).unwrap_or_default()).exists())),
+        "path_normalize" => {
+            let raw = args.first().map(|v| v.display()).unwrap_or_default();
+            let norm = raw.replace('\\', "/");
+            let abs = norm.starts_with('/');
+            let mut segs: Vec<&str> = Vec::new();
+            for s in norm.split('/') {
+                if s.is_empty() || s == "." { continue; }
+                if s == ".." {
+                    if let Some(&last) = segs.last() {
+                        if last != ".." { segs.pop(); continue; }
+                    }
+                    if !abs { segs.push(".."); }
+                } else {
+                    segs.push(s);
+                }
+            }
+            let out = if abs { format!("/{}", segs.join("/")) } else if segs.is_empty() { ".".into() } else { segs.join("/") };
+            Ok(Value::Str(out))
+        }
+        "path_join" => {
+            let mut parts: Vec<String> = Vec::new();
+            match args.first() {
+                Some(Value::List(l)) => {
+                    for x in l.borrow().iter() {
+                        let s = x.display().replace('\\', "/");
+                        let trimmed = s.trim_matches('/');
+                        if !trimmed.is_empty() { parts.push(trimmed.to_string()); }
+                    }
+                }
+                _ => {
+                    for x in &args {
+                        let s = x.display().replace('\\', "/");
+                        let trimmed = s.trim_matches('/');
+                        if !trimmed.is_empty() { parts.push(trimmed.to_string()); }
+                    }
+                }
+            }
+            let joined = parts.join("/");
+            let lead = args.first().and_then(|v| if let Value::List(l) = v { l.borrow().first().map(|f| f.display().replace('\\', "/").starts_with('/')) } else { Some(v.display().replace('\\', "/").starts_with('/')) }).unwrap_or(false);
+            Ok(Value::Str(if lead { format!("/{}", joined) } else { joined }))
+        }
+        "path_dirname" => {
+            let raw = args.first().map(|v| v.display()).unwrap_or_default().replace('\\', "/");
+            let t = raw.trim_end_matches('/');
+            if t.is_empty() { return Ok(Value::Str(if raw.starts_with('/') { "/".into() } else { ".".into() })); }
+            match t.rfind('/') {
+                Some(0) => Ok(Value::Str("/".into())),
+                Some(idx) => Ok(Value::Str(t[..idx].to_string())),
+                None => Ok(Value::Str(".".into())),
+            }
+        }
+        "path_basename" => {
+            let raw = args.first().map(|v| v.display()).unwrap_or_default().replace('\\', "/");
+            let t = raw.trim_end_matches('/');
+            if t.is_empty() { return Ok(Value::Str(String::new())); }
+            Ok(Value::Str(t.rsplit('/').next().unwrap_or(t).to_string()))
+        }
+        "path_ext" => {
+            let raw = args.first().map(|v| v.display()).unwrap_or_default().replace('\\', "/");
+            let base = raw.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            match base.rfind('.') {
+                Some(0) | None => Ok(Value::Str(String::new())),
+                Some(i) => Ok(Value::Str(base[i + 1..].to_string())),
+            }
+        }
+        "fs_mkdir_all" => {
+            let p = args.first().map(|v| v.display()).unwrap_or_default();
+            fs::create_dir_all(&p).map_err(|e| format!("fs_mkdir_all '{}': {}", p, e))?;
+            Ok(Value::Null)
+        }
+        "fs_read_text" => {
+            let p = args.first().map(|v| v.display()).unwrap_or_default();
+            let bytes = fs::read(&p).map_err(|e| format!("fs_read_text '{}': {}", p, e))?;
+            let text = String::from_utf8(bytes).map_err(|_| format!("fs_read_text '{}': invalid UTF-8", p))?;
+            Ok(Value::Str(text))
+        }
+        "fs_write_text" => {
+            let p = args.first().map(|v| v.display()).unwrap_or_default();
+            let c = args.get(1).map(|v| v.display()).unwrap_or_default();
+            if let Some(parent) = std::path::Path::new(&p).parent() {
+                if !parent.as_os_str().is_empty() { let _ = fs::create_dir_all(parent); }
+            }
+            fs::write(&p, c).map_err(|e| format!("fs_write_text '{}': {}", p, e))?;
+            Ok(Value::Null)
+        }
+        "fs_list_dir" => {
+            let p = args.first().map(|v| v.display()).unwrap_or_else(|| ".".into());
+            let mut out = Vec::new();
+            for e in fs::read_dir(&p).map_err(|e| format!("fs_list_dir '{}': {}", p, e))? {
+                if let Ok(entry) = e { out.push(entry.file_name().to_string_lossy().to_string()); }
+            }
+            out.sort();
+            Ok(Value::List(Rc::new(RefCell::new(out.into_iter().map(Value::Str).collect()))))
+        }
+        "str_trim" => Ok(Value::Str(args.first().map(|v| v.display().trim().to_string()).unwrap_or_default())),
+        "str_starts_with" => {
+            let s = args.first().map(|v| v.display()).unwrap_or_default();
+            let p = args.get(1).map(|v| v.display()).unwrap_or_default();
+            Ok(Value::Bool(s.starts_with(&p)))
+        }
+        "str_ends_with" => {
+            let s = args.first().map(|v| v.display()).unwrap_or_default();
+            let p = args.get(1).map(|v| v.display()).unwrap_or_default();
+            Ok(Value::Bool(s.ends_with(&p)))
+        }
+        "str_contains" => {
+            let s = args.first().map(|v| v.display()).unwrap_or_default();
+            let p = args.get(1).map(|v| v.display()).unwrap_or_default();
+            Ok(Value::Bool(s.contains(&p)))
+        }
+        "str_replace" => {
+            let s = args.first().map(|v| v.display()).unwrap_or_default();
+            let old = args.get(1).map(|v| v.display()).unwrap_or_default();
+            let new_s = args.get(2).map(|v| v.display()).unwrap_or_default();
+            if old.is_empty() { return Ok(Value::Str(s)); }
+            Ok(Value::Str(s.replace(&old, &new_s)))
+        }
+        "unit_convert" => {
+            let val = args.first().and_then(|v| if let Value::Num(n) = v { Some(*n) } else { None }).ok_or("unit_convert: expected numeric value")?;
+            let from = args.get(1).map(|v| v.display()).unwrap_or_default();
+            let to = args.get(2).map(|v| v.display()).unwrap_or_default();
+            let to_m = |u: &str| -> Result<f64, String> {
+                match u {
+                    "m" => Ok(1.0),
+                    "mm" => Ok(0.001),
+                    "cm" => Ok(0.01),
+                    "ft" => Ok(0.3048),
+                    "in" => Ok(0.0254),
+                    _ => Err(format!("unit_convert: unknown unit '{}'", u)),
+                }
+            };
+            Ok(Value::Num(val * to_m(&from)? / to_m(&to)?))
+        }
+        "unit_area_rect" => {
+            let w = args.first().and_then(|v| if let Value::Num(n) = v { Some(*n) } else { None }).ok_or("unit_area_rect: expected width")?;
+            let d = args.get(1).and_then(|v| if let Value::Num(n) = v { Some(*n) } else { None }).ok_or("unit_area_rect: expected depth")?;
+            let u = args.get(2).map(|v| v.display()).unwrap_or_else(|| "m".into());
+            let f = match u.as_str() { "m" => 1.0, "mm" => 0.001, "cm" => 0.01, "ft" => 0.3048, "in" => 0.0254, _ => return Err(format!("unit_area_rect: unknown unit '{}'", u)) };
+            Ok(Value::Num((w * f) * (d * f)))
+        }
+        "unit_volume_box" => {
+            let w = args.first().and_then(|v| if let Value::Num(n) = v { Some(*n) } else { None }).ok_or("unit_volume_box: expected width")?;
+            let d = args.get(1).and_then(|v| if let Value::Num(n) = v { Some(*n) } else { None }).ok_or("unit_volume_box: expected depth")?;
+            let h = args.get(2).and_then(|v| if let Value::Num(n) = v { Some(*n) } else { None }).ok_or("unit_volume_box: expected height")?;
+            let u = args.get(3).map(|v| v.display()).unwrap_or_else(|| "m".into());
+            let f = match u.as_str() { "m" => 1.0, "mm" => 0.001, "cm" => 0.01, "ft" => 0.3048, "in" => 0.0254, _ => return Err(format!("unit_volume_box: unknown unit '{}'", u)) };
+            Ok(Value::Num((w * f) * (d * f) * (h * f)))
+        }
         "sleep" => {
             let ms = args.first().and_then(|v| if let Value::Num(n) = v { Some(*n as u64) } else { None }).unwrap_or(0);
             std::thread::sleep(std::time::Duration::from_millis(ms));

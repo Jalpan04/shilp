@@ -199,6 +199,46 @@ fn emit_call(name, args):
         return "slp_read_file(" + args[0] + ")"
     if name == "write_file":
         return "slp_write_file(" + args[0] + ", " + args[1] + ")"
+    if name == "path_join":
+        return "slp_path_join(" + args[0] + ")"
+    if name == "path_dirname":
+        return "slp_path_dirname(" + args[0] + ")"
+    if name == "path_basename":
+        return "slp_path_basename(" + args[0] + ")"
+    if name == "path_ext":
+        return "slp_path_ext(" + args[0] + ")"
+    if name == "path_normalize":
+        return "slp_path_normalize(" + args[0] + ")"
+    if name == "fs_exists":
+        return "slp_fs_exists(" + args[0] + ")"
+    if name == "fs_mkdir_all":
+        return "slp_fs_mkdir_all(" + args[0] + ")"
+    if name == "fs_read_text":
+        return "slp_fs_read_text(" + args[0] + ")"
+    if name == "fs_write_text":
+        return "slp_fs_write_text(" + args[0] + ", " + args[1] + ")"
+    if name == "fs_list_dir":
+        return "slp_fs_list_dir(" + args[0] + ")"
+    if name == "json_parse":
+        return "slp_json_parse(" + args[0] + ")"
+    if name == "json_stringify":
+        return "slp_json_stringify(" + args[0] + ")"
+    if name == "str_trim":
+        return "slp_str_trim(" + args[0] + ")"
+    if name == "str_starts_with":
+        return "slp_str_starts_with(" + args[0] + ", " + args[1] + ")"
+    if name == "str_ends_with":
+        return "slp_str_ends_with(" + args[0] + ", " + args[1] + ")"
+    if name == "str_contains":
+        return "slp_str_contains(" + args[0] + ", " + args[1] + ")"
+    if name == "str_replace":
+        return "slp_str_replace(" + args[0] + ", " + args[1] + ", " + args[2] + ")"
+    if name == "unit_convert":
+        return "slp_unit_convert(" + args[0] + ", " + args[1] + ", " + args[2] + ")"
+    if name == "unit_area_rect":
+        return "slp_unit_area_rect(" + args[0] + ", " + args[1] + ", " + args[2] + ")"
+    if name == "unit_volume_box":
+        return "slp_unit_volume_box(" + args[0] + ", " + args[1] + ", " + args[2] + ", " + args[3] + ")"
     if name == "cli_args":
         return "slp_cli_args()"
     if name == "exit":

@@ -567,6 +567,410 @@ static SlpVal slp_write_file(SlpVal path, SlpVal content) {
     return slp_null();
 }
 
+/* ---- Standard library parity: path, fs, json, str, units ---- */
+static char* slp_dup_slash(const char* raw) {
+    size_t n = strlen(raw);
+    char* s = (char*)slp_alloc(n + 1);
+    for (size_t i = 0; i < n; i++) s[i] = raw[i] == '\\' ? '/' : raw[i];
+    s[n] = '\0';
+    return s;
+}
+
+static SlpVal slp_path_normalize(SlpVal p) {
+    char* norm = slp_dup_slash(slp_to_cstr(p));
+    int is_abs = norm[0] == '/';
+    SlpVal segs = slp_list();
+    char* tok = norm;
+    while (*tok) {
+        while (*tok == '/') tok++;
+        if (!*tok) break;
+        char* end = tok;
+        while (*end && *end != '/') end++;
+        char saved = *end;
+        *end = '\0';
+        if (strcmp(tok, ".") == 0) {
+        } else if (strcmp(tok, "..") == 0) {
+            if (segs.as.list->len > 0 && strcmp(segs.as.list->items[segs.as.list->len - 1].as.str, "..") != 0) {
+                segs.as.list->len--;
+            } else if (!is_abs) {
+                slp_push(segs, slp_str(".."));
+            }
+        } else {
+            slp_push(segs, slp_str(tok));
+        }
+        *end = saved;
+        tok = end;
+    }
+    if (segs.as.list->len == 0) return slp_str(is_abs ? "/" : ".");
+    size_t cap = 64, pos = 0;
+    char* out = (char*)slp_alloc(cap);
+    if (is_abs) out[pos++] = '/';
+    for (size_t i = 0; i < segs.as.list->len; i++) {
+        const char* sg = segs.as.list->items[i].as.str;
+        size_t sl = strlen(sg);
+        size_t need = pos + sl + 2;
+        if (need > cap) { while (cap < need) cap *= 2; out = (char*)slp_realloc(out, cap); }
+        if (i > 0) out[pos++] = '/';
+        memcpy(out + pos, sg, sl);
+        pos += sl;
+    }
+    out[pos] = '\0';
+    SlpVal v; v.kind = SLP_STR; v.as.str = out; return v;
+}
+
+static SlpVal slp_path_join(SlpVal parts) {
+    if (parts.kind != SLP_LIST) return slp_throw(slp_str("path_join expects List"));
+    int lead = 0;
+    size_t cap = 64, pos = 0;
+    char* out = (char*)slp_alloc(cap);
+    int first_emitted = 0;
+    for (size_t i = 0; i < parts.as.list->len; i++) {
+        char* s = slp_dup_slash(slp_to_cstr(parts.as.list->items[i]));
+        if (i == 0 && s[0] == '/') lead = 1;
+        char* a = s;
+        while (*a == '/') a++;
+        size_t len = strlen(a);
+        while (len > 0 && a[len - 1] == '/') { a[--len] = '\0'; }
+        if (len == 0) continue;
+        size_t need = pos + len + 3;
+        if (need > cap) { while (cap < need) cap *= 2; out = (char*)slp_realloc(out, cap); }
+        if (lead && !first_emitted) out[pos++] = '/';
+        if (first_emitted) out[pos++] = '/';
+        memcpy(out + pos, a, len);
+        pos += len;
+        first_emitted = 1;
+    }
+    out[pos] = '\0';
+    SlpVal v; v.kind = SLP_STR; v.as.str = out; return v;
+}
+
+static SlpVal slp_path_dirname(SlpVal p) {
+    char* s = slp_dup_slash(slp_to_cstr(p));
+    int is_abs = s[0] == '/';
+    size_t len = strlen(s);
+    while (len > 0 && s[len - 1] == '/') s[--len] = '\0';
+    if (len == 0) return slp_str(is_abs ? "/" : ".");
+    char* slash = strrchr(s, '/');
+    if (!slash) return slp_str(".");
+    if (slash == s) return slp_str("/");
+    *slash = '\0';
+    return slp_str(s);
+}
+
+static SlpVal slp_path_basename(SlpVal p) {
+    char* s = slp_dup_slash(slp_to_cstr(p));
+    size_t len = strlen(s);
+    while (len > 0 && s[len - 1] == '/') s[--len] = '\0';
+    if (len == 0) return slp_str("");
+    char* slash = strrchr(s, '/');
+    return slp_str(slash ? slash + 1 : s);
+}
+
+static SlpVal slp_path_ext(SlpVal p) {
+    SlpVal b = slp_path_basename(p);
+    const char* s = b.as.str;
+    const char* dot = strrchr(s, '.');
+    if (!dot || dot == s) return slp_str("");
+    return slp_str(dot + 1);
+}
+
+static SlpVal slp_fs_exists(SlpVal p) {
+    const char* path = slp_to_cstr(p);
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    return slp_bool(attr != INVALID_FILE_ATTRIBUTES);
+#else
+    struct stat st;
+    return slp_bool(stat(path, &st) == 0);
+#endif
+}
+
+static SlpVal slp_fs_mkdir_all(SlpVal p) {
+    const char* path = slp_to_cstr(p);
+    char buf[1024];
+    size_t n = strlen(path);
+    if (n >= sizeof(buf)) return slp_throw(slp_str("fs_mkdir_all: path too long"));
+    memcpy(buf, path, n + 1);
+    slp_ensure_parent_dirs(buf);
+#ifdef _WIN32
+    CreateDirectoryA(buf, NULL);
+#else
+    mkdir(buf, 0755);
+#endif
+    return slp_null();
+}
+
+static SlpVal slp_fs_read_text(SlpVal p) {
+    const char* path = slp_to_cstr(p);
+    FILE* f = fopen(path, "rb");
+    if (!f) return slp_throw(slp_str("fs_read_text: cannot open file"));
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char* buf = (char*)slp_alloc((size_t)sz + 1);
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    SlpVal v; v.kind = SLP_STR; v.as.str = buf; return v;
+}
+
+static SlpVal slp_fs_write_text(SlpVal p, SlpVal s) {
+    const char* path = slp_to_cstr(p);
+    slp_ensure_parent_dirs(path);
+    FILE* f = fopen(path, "wb");
+    if (!f) return slp_throw(slp_str("fs_write_text: cannot write file"));
+    const char* txt = slp_to_cstr(s);
+    fwrite(txt, 1, strlen(txt), f);
+    fclose(f);
+    return slp_null();
+}
+
+static SlpVal slp_fs_list_dir(SlpVal p) {
+    SlpVal out = slp_list();
+    const char* dir = slp_to_cstr(p);
+#ifdef _WIN32
+    char pat[1024];
+    snprintf(pat, sizeof(pat), "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return slp_throw(slp_str("fs_list_dir: cannot open directory"));
+    do {
+        if (strcmp(fd.cFileName, ".") != 0 && strcmp(fd.cFileName, "..") != 0)
+            slp_push(out, slp_str(fd.cFileName));
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#endif
+    SlpList* lst = out.as.list;
+    for (size_t i = 0; i < lst->len; i++)
+        for (size_t j = i + 1; j < lst->len; j++)
+            if (strcmp(lst->items[i].as.str, lst->items[j].as.str) > 0) {
+                SlpVal t = lst->items[i]; lst->items[i] = lst->items[j]; lst->items[j] = t;
+            }
+    return out;
+}
+
+static SlpVal slp_str_trim(SlpVal s) {
+    const char* raw = slp_to_cstr(s);
+    while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') raw++;
+    size_t len = strlen(raw);
+    while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t' || raw[len - 1] == '\r' || raw[len - 1] == '\n')) len--;
+    char* out = (char*)slp_alloc(len + 1);
+    memcpy(out, raw, len);
+    out[len] = '\0';
+    SlpVal v; v.kind = SLP_STR; v.as.str = out; return v;
+}
+
+static SlpVal slp_str_starts_with(SlpVal s, SlpVal pre) {
+    const char* a = slp_to_cstr(s);
+    const char* b = slp_to_cstr(pre);
+    size_t bl = strlen(b);
+    return slp_bool(strncmp(a, b, bl) == 0);
+}
+
+static SlpVal slp_str_ends_with(SlpVal s, SlpVal suf) {
+    const char* a = slp_to_cstr(s);
+    const char* b = slp_to_cstr(suf);
+    size_t al = strlen(a), bl = strlen(b);
+    if (bl > al) return slp_bool(0);
+    return slp_bool(strcmp(a + (al - bl), b) == 0);
+}
+
+static SlpVal slp_str_contains(SlpVal s, SlpVal sub) {
+    return slp_bool(strstr(slp_to_cstr(s), slp_to_cstr(sub)) != NULL);
+}
+
+static SlpVal slp_str_replace(SlpVal s, SlpVal old_s, SlpVal new_s) {
+    const char* src = slp_to_cstr(s);
+    const char* o = slp_to_cstr(old_s);
+    const char* n = slp_to_cstr(new_s);
+    size_t ol = strlen(o), nl = strlen(n);
+    if (ol == 0) return slp_str(src);
+    size_t cap = strlen(src) + 16, pos = 0;
+    char* out = (char*)slp_alloc(cap);
+    const char* cur = src;
+    const char* hit;
+    while ((hit = strstr(cur, o)) != NULL) {
+        size_t chunk = (size_t)(hit - cur);
+        size_t need = pos + chunk + nl + 1;
+        if (need > cap) { while (cap < need) cap *= 2; out = (char*)slp_realloc(out, cap); }
+        memcpy(out + pos, cur, chunk); pos += chunk;
+        memcpy(out + pos, n, nl); pos += nl;
+        cur = hit + ol;
+    }
+    size_t tail = strlen(cur);
+    if (pos + tail + 1 > cap) out = (char*)slp_realloc(out, pos + tail + 1);
+    memcpy(out + pos, cur, tail + 1);
+    SlpVal v; v.kind = SLP_STR; v.as.str = out; return v;
+}
+
+static double slp_unit_factor(const char* u) {
+    if (strcmp(u, "m") == 0) return 1.0;
+    if (strcmp(u, "mm") == 0) return 0.001;
+    if (strcmp(u, "cm") == 0) return 0.01;
+    if (strcmp(u, "ft") == 0) return 0.3048;
+    if (strcmp(u, "in") == 0) return 0.0254;
+    return -1.0;
+}
+
+static SlpVal slp_unit_convert(SlpVal val, SlpVal from, SlpVal to) {
+    double f = slp_unit_factor(slp_to_cstr(from));
+    double t = slp_unit_factor(slp_to_cstr(to));
+    if (f < 0.0 || t < 0.0) return slp_throw(slp_str("unit_convert: unknown unit"));
+    return slp_num(val.as.num * f / t);
+}
+
+static SlpVal slp_unit_area_rect(SlpVal w, SlpVal d, SlpVal u) {
+    double f = slp_unit_factor(slp_to_cstr(u));
+    if (f < 0.0) return slp_throw(slp_str("unit_area_rect: unknown unit"));
+    return slp_num((w.as.num * f) * (d.as.num * f));
+}
+
+static SlpVal slp_unit_volume_box(SlpVal w, SlpVal d, SlpVal h, SlpVal u) {
+    double f = slp_unit_factor(slp_to_cstr(u));
+    if (f < 0.0) return slp_throw(slp_str("unit_volume_box: unknown unit"));
+    return slp_num((w.as.num * f) * (d.as.num * f) * (h.as.num * f));
+}
+
+static void slp_js_skip_ws(const char** p) {
+    while (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n') (*p)++;
+}
+
+static SlpVal slp_js_parse_str(const char** p) {
+    if (**p != '"') return slp_throw(slp_str("json_parse: expected string"));
+    (*p)++;
+    size_t cap = 32, pos = 0;
+    char* out = (char*)slp_alloc(cap);
+    while (**p && **p != '"') {
+        char ch = *(*p)++;
+        if (ch == '\\' && **p) {
+            char e = *(*p)++;
+            if (e == 'n') ch = '\n';
+            else if (e == 'r') ch = '\r';
+            else if (e == 't') ch = '\t';
+            else ch = e;
+        }
+        if (pos + 2 > cap) { cap *= 2; out = (char*)slp_realloc(out, cap); }
+        out[pos++] = ch;
+    }
+    if (**p != '"') return slp_throw(slp_str("json_parse: unterminated string"));
+    (*p)++;
+    out[pos] = '\0';
+    SlpVal v; v.kind = SLP_STR; v.as.str = out; return v;
+}
+
+static SlpVal slp_js_parse_val(const char** p, int depth) {
+    if (depth > 64) return slp_throw(slp_str("json_parse: max depth exceeded"));
+    slp_js_skip_ws(p);
+    if (**p == '"') return slp_js_parse_str(p);
+    if (**p == '[') {
+        (*p)++;
+        SlpVal l = slp_list();
+        slp_js_skip_ws(p);
+        if (**p == ']') { (*p)++; return l; }
+        while (**p) {
+            slp_push(l, slp_js_parse_val(p, depth + 1));
+            slp_js_skip_ws(p);
+            if (**p == ',') { (*p)++; continue; }
+            if (**p == ']') { (*p)++; return l; }
+            return slp_throw(slp_str("json_parse: expected ',' or ']'"));
+        }
+        return slp_throw(slp_str("json_parse: unterminated array"));
+    }
+    if (**p == '{') {
+        (*p)++;
+        SlpVal m = slp_map();
+        slp_js_skip_ws(p);
+        if (**p == '}') { (*p)++; return m; }
+        while (**p) {
+            slp_js_skip_ws(p);
+            SlpVal k = slp_js_parse_str(p);
+            slp_js_skip_ws(p);
+            if (**p != ':') return slp_throw(slp_str("json_parse: expected ':'"));
+            (*p)++;
+            slp_set(m, k, slp_js_parse_val(p, depth + 1));
+            slp_js_skip_ws(p);
+            if (**p == ',') { (*p)++; continue; }
+            if (**p == '}') { (*p)++; return m; }
+            return slp_throw(slp_str("json_parse: expected ',' or '}'"));
+        }
+        return slp_throw(slp_str("json_parse: unterminated object"));
+    }
+    if (strncmp(*p, "true", 4) == 0) { *p += 4; return slp_bool(1); }
+    if (strncmp(*p, "false", 5) == 0) { *p += 5; return slp_bool(0); }
+    if (strncmp(*p, "null", 4) == 0) { *p += 4; return slp_null(); }
+    char* end = NULL;
+    double d = strtod(*p, &end);
+    if (end == *p) return slp_throw(slp_str("json_parse: unexpected token"));
+    *p = end;
+    return slp_num(d);
+}
+
+static SlpVal slp_json_parse(SlpVal s) {
+    const char* p = slp_to_cstr(s);
+    SlpVal res = slp_js_parse_val(&p, 0);
+    slp_js_skip_ws(&p);
+    if (*p != '\0') return slp_throw(slp_str("json_parse: trailing characters"));
+    return res;
+}
+
+static void slp_js_buf_append(char** buf, size_t* pos, size_t* cap, const char* s) {
+    size_t sl = strlen(s);
+    if (*pos + sl + 2 > *cap) { while (*cap < *pos + sl + 2) *cap *= 2; *buf = (char*)slp_realloc(*buf, *cap); }
+    memcpy(*buf + *pos, s, sl);
+    *pos += sl;
+    (*buf)[*pos] = '\0';
+}
+
+static void slp_js_emit(SlpVal v, char** buf, size_t* pos, size_t* cap, int depth) {
+    if (depth > 64) { slp_throw(slp_str("json_stringify: max depth exceeded")); return; }
+    if (v.kind == SLP_NULL) slp_js_buf_append(buf, pos, cap, "null");
+    else if (v.kind == SLP_BOOL) slp_js_buf_append(buf, pos, cap, v.as.boolean ? "true" : "false");
+    else if (v.kind == SLP_NUM) {
+        if (!isfinite(v.as.num)) { slp_throw(slp_str("json_stringify: non-finite number")); return; }
+        char nb[64];
+        if (fabs(v.as.num - (double)(long long)v.as.num) < 1e-9 && fabs(v.as.num) < 1e15) snprintf(nb, sizeof(nb), "%lld", (long long)v.as.num);
+        else snprintf(nb, sizeof(nb), "%g", v.as.num);
+        slp_js_buf_append(buf, pos, cap, nb);
+    } else if (v.kind == SLP_STR) {
+        slp_js_buf_append(buf, pos, cap, "\"");
+        for (const char* s = v.as.str; *s; s++) {
+            if (*s == '"') slp_js_buf_append(buf, pos, cap, "\\\"");
+            else if (*s == '\\') slp_js_buf_append(buf, pos, cap, "\\\\");
+            else if (*s == '\n') slp_js_buf_append(buf, pos, cap, "\\n");
+            else if (*s == '\r') slp_js_buf_append(buf, pos, cap, "\\r");
+            else if (*s == '\t') slp_js_buf_append(buf, pos, cap, "\\t");
+            else { char c[2] = { *s, '\0' }; slp_js_buf_append(buf, pos, cap, c); }
+        }
+        slp_js_buf_append(buf, pos, cap, "\"");
+    } else if (v.kind == SLP_LIST) {
+        slp_js_buf_append(buf, pos, cap, "[");
+        for (size_t i = 0; i < v.as.list->len; i++) {
+            if (i > 0) slp_js_buf_append(buf, pos, cap, ",");
+            slp_js_emit(v.as.list->items[i], buf, pos, cap, depth + 1);
+        }
+        slp_js_buf_append(buf, pos, cap, "]");
+    } else if (v.kind == SLP_MAP) {
+        SlpVal ks = slp_keys(v);
+        slp_js_buf_append(buf, pos, cap, "{");
+        for (size_t i = 0; i < ks.as.list->len; i++) {
+            if (i > 0) slp_js_buf_append(buf, pos, cap, ",");
+            SlpVal k = ks.as.list->items[i];
+            slp_js_emit(k, buf, pos, cap, depth + 1);
+            slp_js_buf_append(buf, pos, cap, ":");
+            slp_js_emit(slp_get(v, k), buf, pos, cap, depth + 1);
+        }
+        slp_js_buf_append(buf, pos, cap, "}");
+    } else slp_js_buf_append(buf, pos, cap, "null");
+}
+
+static SlpVal slp_json_stringify(SlpVal v) {
+    size_t cap = 64, pos = 0;
+    char* buf = (char*)slp_alloc(cap);
+    buf[0] = '\0';
+    slp_js_emit(v, &buf, &pos, &cap, 0);
+    SlpVal r; r.kind = SLP_STR; r.as.str = buf; return r;
+}
+
 static SlpVal slp_cli_args(void) {
     SlpVal l = slp_list();
     for (int i = 1; i < g_slp_argc; i++) slp_push(l, slp_str(g_slp_argv[i]));
