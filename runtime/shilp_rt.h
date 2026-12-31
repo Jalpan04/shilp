@@ -6,6 +6,13 @@
 #include <string.h>
 #include <math.h>
 #include <setjmp.h>
+#if defined(_MSC_VER)
+#define SLP_TLS __declspec(thread)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define SLP_TLS _Thread_local
+#else
+#define SLP_TLS __thread
+#endif
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -13,12 +20,14 @@
 #include <bcrypt.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#if defined(_MSC_VER)
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3dcompiler.lib")
+#endif
 #endif
 
 typedef enum {
@@ -58,8 +67,8 @@ struct SlpVal {
     } as;
 };
 
-static jmp_buf* g_slp_try_env = NULL;
-static SlpVal g_slp_last_err;
+static SLP_TLS jmp_buf* g_slp_try_env = NULL;
+static SLP_TLS SlpVal g_slp_last_err;
 
 static SlpVal slp_null(void);
 static SlpVal slp_ptr(void* p) { SlpVal v; v.kind = SLP_PTR; v.as.ptr = p; return v; }
@@ -81,22 +90,47 @@ typedef struct SlpArenaBlk {
 } SlpArenaBlk;
 static SlpArenaBlk* g_slp_arena = NULL;
 
+#ifdef _WIN32
+static INIT_ONCE g_slp_arena_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_slp_arena_cs;
+static BOOL CALLBACK slp_arena_cs_init(PINIT_ONCE o, PVOID p, PVOID* c) {
+    (void)o; (void)p; (void)c;
+    InitializeCriticalSection(&g_slp_arena_cs);
+    return TRUE;
+}
+static void slp_arena_lock(void) {
+    InitOnceExecuteOnce(&g_slp_arena_once, slp_arena_cs_init, NULL, NULL);
+    EnterCriticalSection(&g_slp_arena_cs);
+}
+static void slp_arena_unlock(void) {
+    LeaveCriticalSection(&g_slp_arena_cs);
+}
+#else
+static void slp_arena_lock(void) {}
+static void slp_arena_unlock(void) {}
+#endif
+
 static void* slp_alloc(size_t sz) {
     void* p = calloc(1, sz ? sz : 1);
     SlpArenaBlk* b = (SlpArenaBlk*)malloc(sizeof(SlpArenaBlk));
+    if (!p || !b) { fprintf(stderr, "Out of memory\n"); exit(1); }
     b->ptr = p;
+    slp_arena_lock();
     b->next = g_slp_arena;
     g_slp_arena = b;
+    slp_arena_unlock();
     return p;
 }
 
 static void slp_arena_free_all(void) {
+    slp_arena_lock();
     while (g_slp_arena) {
         SlpArenaBlk* n = g_slp_arena->next;
         free(g_slp_arena->ptr);
         free(g_slp_arena);
         g_slp_arena = n;
     }
+    slp_arena_unlock();
 }
 
 static SlpVal slp_null(void) { SlpVal v; v.kind = SLP_NULL; return v; }
@@ -149,7 +183,32 @@ static char* slp_to_cstr(SlpVal v) {
     }
     if (v.kind == SLP_BOOL) return v.as.boolean ? "true" : "false";
     if (v.kind == SLP_NULL) return "null";
-    if (v.kind == SLP_LIST) return "<list>";
+    if (v.kind == SLP_LIST) {
+        size_t cap = 16, pos = 1;
+        char* out = (char*)slp_alloc(cap);
+        out[0] = '[';
+        for (size_t i = 0; i < v.as.list->len; i++) {
+            const char* p = slp_to_cstr(v.as.list->items[i]);
+            size_t pl = strlen(p);
+            size_t need = pos + pl + 4;
+            if (need > cap) {
+                while (cap < need) cap *= 2;
+                char* nb = (char*)slp_alloc(cap);
+                memcpy(nb, out, pos);
+                out = nb;
+            }
+            if (i > 0) { out[pos++] = ','; out[pos++] = ' '; }
+            memcpy(out + pos, p, pl);
+            pos += pl;
+        }
+        out[pos++] = ']';
+        out[pos] = '\0';
+        return out;
+    }
+    if (v.kind == SLP_PTR) {
+        snprintf(buf, sizeof(buf), "<ptr:%p>", v.as.ptr);
+        return slp_str(buf).as.str;
+    }
     return "<map>";
 }
 
@@ -166,7 +225,7 @@ static SlpVal slp_add(SlpVal a, SlpVal b) {
     const char* sa = slp_to_cstr(a);
     const char* sb = slp_to_cstr(b);
     size_t la = strlen(sa), lb = strlen(sb);
-    char* out = (char*)malloc(la + lb + 1);
+    char* out = (char*)slp_alloc(la + lb + 1);
     memcpy(out, sa, la);
     memcpy(out + la, sb, lb + 1);
     SlpVal v; v.kind = SLP_STR; v.as.str = out; return v;
@@ -184,6 +243,29 @@ static SlpVal slp_eq(SlpVal a, SlpVal b) {
     if (a.kind == SLP_NUM) return slp_bool(fabs(a.as.num - b.as.num) < 1e-9);
     if (a.kind == SLP_STR) return slp_bool(strcmp(a.as.str, b.as.str) == 0);
     if (a.kind == SLP_BOOL) return slp_bool(a.as.boolean == b.as.boolean);
+    if (a.kind == SLP_PTR) return slp_bool(a.as.ptr == b.as.ptr);
+    if (a.kind == SLP_LIST) {
+        if (a.as.list->len != b.as.list->len) return slp_bool(0);
+        for (size_t i = 0; i < a.as.list->len; i++) {
+            if (!slp_eq(a.as.list->items[i], b.as.list->items[i]).as.boolean) return slp_bool(0);
+        }
+        return slp_bool(1);
+    }
+    if (a.kind == SLP_MAP) {
+        if (a.as.map->len != b.as.map->len) return slp_bool(0);
+        for (size_t i = 0; i < a.as.map->len; i++) {
+            int found = 0;
+            for (size_t j = 0; j < b.as.map->len; j++) {
+                if (strcmp(a.as.map->keys[i], b.as.map->keys[j]) == 0) {
+                    if (!slp_eq(a.as.map->vals[i], b.as.map->vals[j]).as.boolean) return slp_bool(0);
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) return slp_bool(0);
+        }
+        return slp_bool(1);
+    }
     return slp_bool(a.kind == SLP_NULL);
 }
 
@@ -191,8 +273,12 @@ static SlpVal slp_ne(SlpVal a, SlpVal b) { return slp_bool(!slp_eq(a, b).as.bool
 
 static int slp_cmp(SlpVal a, SlpVal b) {
     if (a.kind == SLP_STR && b.kind == SLP_STR) return strcmp(a.as.str, b.as.str);
-    if (a.as.num < b.as.num) return -1;
-    if (a.as.num > b.as.num) return 1;
+    if (a.kind == SLP_NUM && b.kind == SLP_NUM) {
+        if (a.as.num < b.as.num) return -1;
+        if (a.as.num > b.as.num) return 1;
+        return 0;
+    }
+    slp_throw(slp_str("Type error: cannot compare incompatible values"));
     return 0;
 }
 
@@ -819,10 +905,15 @@ static SlpVal slp_gpu_read(SlpVal bv) {
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     ID3D11Buffer* stg = NULL;
-    g_slp_d3d_dev->lpVtbl->CreateBuffer(g_slp_d3d_dev, &desc, NULL, &stg);
+    HRESULT hr = g_slp_d3d_dev->lpVtbl->CreateBuffer(g_slp_d3d_dev, &desc, NULL, &stg);
+    if (FAILED(hr) || !stg) return slp_throw(slp_str("GPU staging CreateBuffer failed"));
     g_slp_d3d_ctx->lpVtbl->CopyResource(g_slp_d3d_ctx, (ID3D11Resource*)stg, (ID3D11Resource*)gb->buf);
     D3D11_MAPPED_SUBRESOURCE ms = {0};
-    g_slp_d3d_ctx->lpVtbl->Map(g_slp_d3d_ctx, (ID3D11Resource*)stg, 0, D3D11_MAP_READ, 0, &ms);
+    hr = g_slp_d3d_ctx->lpVtbl->Map(g_slp_d3d_ctx, (ID3D11Resource*)stg, 0, D3D11_MAP_READ, 0, &ms);
+    if (FAILED(hr) || !ms.pData) {
+        stg->lpVtbl->Release(stg);
+        return slp_throw(slp_str("GPU Map failed"));
+    }
     SlpVal out = slp_list();
     float* p = (float*)ms.pData;
     for (size_t i = 0; i < gb->len; i++) slp_push(out, slp_num((double)p[i]));
@@ -830,6 +921,31 @@ static SlpVal slp_gpu_read(SlpVal bv) {
     stg->lpVtbl->Release(stg);
     return out;
 }
+#else
+/* Non-Windows explicit runtime error stubs (Shilp native Win32 backend requires Windows/MSVC) */
+static SlpVal slp_http_get(SlpVal u) { (void)u; return slp_throw(slp_str("http_get requires Windows WinHTTP backend")); }
+static SlpVal slp_http_post(SlpVal u, SlpVal b) { (void)u; (void)b; return slp_throw(slp_str("http_post requires Windows WinHTTP backend")); }
+static SlpVal slp_sha256(SlpVal d) { (void)d; return slp_throw(slp_str("sha256 requires Windows BCrypt backend")); }
+static SlpVal slp_chan_new(void) { return slp_throw(slp_str("chan requires Windows backend")); }
+static SlpVal slp_chan_send(SlpVal c, SlpVal v) { (void)c; (void)v; return slp_throw(slp_str("chan_send requires Windows backend")); }
+static SlpVal slp_chan_recv(SlpVal c) { (void)c; return slp_throw(slp_str("chan_recv requires Windows backend")); }
+static SlpVal slp_mutex_new(void) { return slp_throw(slp_str("mutex requires Windows backend")); }
+static SlpVal slp_mutex_lock(SlpVal m) { (void)m; return slp_throw(slp_str("mutex_lock requires Windows backend")); }
+static SlpVal slp_mutex_unlock(SlpVal m) { (void)m; return slp_throw(slp_str("mutex_unlock requires Windows backend")); }
+static SlpVal slp_spawn_fn(SlpVal (*f)(SlpVal), SlpVal a) { (void)f; (void)a; return slp_throw(slp_str("spawn requires Windows backend")); }
+static SlpVal slp_join_task(SlpVal t) { (void)t; return slp_throw(slp_str("join requires Windows backend")); }
+static SlpVal slp_ffi_open(SlpVal p) { (void)p; return slp_throw(slp_str("ffi_open requires Windows backend")); }
+static SlpVal slp_ffi_call1_num(SlpVal l, SlpVal s, SlpVal a) { (void)l; (void)s; (void)a; return slp_throw(slp_str("ffi_call1 requires Windows backend")); }
+static SlpVal slp_ffi_call2_num(SlpVal l, SlpVal s, SlpVal a, SlpVal b) { (void)l; (void)s; (void)a; (void)b; return slp_throw(slp_str("ffi_call2 requires Windows backend")); }
+static SlpVal slp_win_open(SlpVal t, SlpVal w, SlpVal h) { (void)t; (void)w; (void)h; return slp_throw(slp_str("win_open requires Windows backend")); }
+static SlpVal slp_win_poll(SlpVal w) { (void)w; return slp_bool(0); }
+static SlpVal slp_win_clear(SlpVal w, SlpVal c) { (void)w; (void)c; return slp_null(); }
+static SlpVal slp_win_rect(SlpVal w, SlpVal x, SlpVal y, SlpVal ww, SlpVal h, SlpVal c) { (void)w; (void)x; (void)y; (void)ww; (void)h; (void)c; return slp_null(); }
+static SlpVal slp_win_present(SlpVal w) { (void)w; return slp_null(); }
+static SlpVal slp_gpu_compile(SlpVal s, SlpVal e) { (void)s; (void)e; return slp_throw(slp_str("gpu_compile requires Windows D3D11 backend")); }
+static SlpVal slp_gpu_buffer(SlpVal i) { (void)i; return slp_throw(slp_str("gpu_buffer requires Windows D3D11 backend")); }
+static SlpVal slp_gpu_dispatch(SlpVal s, SlpVal b, SlpVal x, SlpVal y, SlpVal z) { (void)s; (void)b; (void)x; (void)y; (void)z; return slp_throw(slp_str("gpu_dispatch requires Windows D3D11 backend")); }
+static SlpVal slp_gpu_read(SlpVal b) { (void)b; return slp_throw(slp_str("gpu_read requires Windows D3D11 backend")); }
 #endif
 
 #endif
