@@ -294,9 +294,17 @@ fn zip_extract_archive(zip_path: &str, dest_dir: &str) -> Result<(), String> {
         let name_len = u16::from_le_bytes([data[i + 26], data[i + 27]]) as usize;
         let extra_len = u16::from_le_bytes([data[i + 28], data[i + 29]]) as usize;
         let name_start = i + 30;
-        let data_start = name_start + name_len + extra_len;
+        let data_start = name_start.checked_add(name_len).and_then(|v| v.checked_add(extra_len)).ok_or("zip_extract: header overflow")?;
+        let data_end = data_start.checked_add(comp_sz).ok_or("zip_extract: size overflow")?;
+        if data_end > data.len() {
+            return Err("zip_extract: truncated archive entry".into());
+        }
         let fname = String::from_utf8_lossy(&data[name_start..name_start + name_len]).to_string();
-        let payload = &data[data_start..data_start + comp_sz];
+        let fpath = std::path::Path::new(&fname);
+        if fpath.is_absolute() || fpath.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_))) {
+            return Err(format!("zip_extract: unsafe entry path '{}'", fname));
+        }
+        let payload = &data[data_start..data_end];
         let out_bytes = if method == 8 {
             let mut dec = DeflateDecoder::new(payload);
             let mut buf = Vec::new();
@@ -305,10 +313,10 @@ fn zip_extract_archive(zip_path: &str, dest_dir: &str) -> Result<(), String> {
         } else {
             payload.to_vec()
         };
-        let target = std::path::Path::new(dest_dir).join(&fname);
+        let target = std::path::Path::new(dest_dir).join(fpath);
         if let Some(p) = target.parent() { let _ = fs::create_dir_all(p); }
         fs::write(target, out_bytes).map_err(|e| e.to_string())?;
-        i = data_start + comp_sz;
+        i = data_end;
     }
     Ok(())
 }
@@ -401,9 +409,35 @@ pub fn call_stdlib(name: &str, args: Vec<Value>) -> Option<Result<Value, String>
             let stream = map.get_mut(id).ok_or("Invalid WebSocket handle")?;
             let mut hdr = [0u8; 2];
             stream.read_exact(&mut hdr).map_err(|e| e.to_string())?;
-            let len = (hdr[1] & 0x7f) as usize;
+            let masked = (hdr[1] & 0x80) != 0;
+            let len_code = hdr[1] & 0x7f;
+            let len: usize = if len_code == 126 {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).map_err(|e| e.to_string())?;
+                u16::from_be_bytes(ext) as usize
+            } else if len_code == 127 {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).map_err(|e| e.to_string())?;
+                let full = u64::from_be_bytes(ext);
+                if full > 64 * 1024 * 1024 {
+                    return Err("ws_recv: frame exceeds 64 MiB limit".into());
+                }
+                full as usize
+            } else {
+                len_code as usize
+            };
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                stream.read_exact(&mut m).map_err(|e| e.to_string())?;
+                Some(m)
+            } else {
+                None
+            };
             let mut buf = vec![0u8; len];
             stream.read_exact(&mut buf).map_err(|e| e.to_string())?;
+            if let Some(m) = mask {
+                for (i, b) in buf.iter_mut().enumerate() { *b ^= m[i % 4]; }
+            }
             Ok(Value::Str(String::from_utf8_lossy(&buf).to_string()))
         })()),
         "sql_open" => Some((|| {

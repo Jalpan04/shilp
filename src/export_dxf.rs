@@ -42,20 +42,40 @@ pub fn export_dxf(b: &Building, out_path: &str) {
             dxf_text(&mut dxf, "TEXT", rx, ry, 0.25, &format!("{} ({:.1} m2)", r.name, r.area_m2()));
         }
 
-        // Walls (mitered quads)
+        // Walls (arc-sampled for curved walls, mitered quads for straight/diagonal walls)
         for w in &lvl.walls {
-            let quad = wall_miter_quad(w, &lvl.walls);
-            for i in 0..4 {
-                let p1 = quad[i];
-                let p2 = quad[(i + 1) % 4];
-                dxf_line(
-                    &mut dxf,
-                    "WALLS",
-                    bx + sb_l + p1.0,
-                    y_cad(sb_f + p1.1),
-                    bx + sb_l + p2.0,
-                    y_cad(sb_f + p2.1),
-                );
+            if w.bulge.abs() > 1e-4 {
+                let steps = 24usize;
+                let h = w.thickness_m * 0.5;
+                let mut outer = Vec::with_capacity(steps + 1);
+                let mut inner = Vec::with_capacity(steps + 1);
+                for i in 0..=steps {
+                    let t = i as f64 / steps as f64;
+                    let ((px, py), (tx, ty)) = crate::csg::wall_point_at(w, t);
+                    let (nx, ny) = (-ty * h, tx * h);
+                    outer.push((bx + sb_l + px + nx, y_cad(sb_f + py + ny)));
+                    inner.push((bx + sb_l + px - nx, y_cad(sb_f + py - ny)));
+                }
+                for i in 0..steps {
+                    dxf_line(&mut dxf, "WALLS", outer[i].0, outer[i].1, outer[i + 1].0, outer[i + 1].1);
+                    dxf_line(&mut dxf, "WALLS", inner[i].0, inner[i].1, inner[i + 1].0, inner[i + 1].1);
+                }
+                dxf_line(&mut dxf, "WALLS", outer[0].0, outer[0].1, inner[0].0, inner[0].1);
+                dxf_line(&mut dxf, "WALLS", outer[steps].0, outer[steps].1, inner[steps].0, inner[steps].1);
+            } else {
+                let quad = wall_miter_quad(w, &lvl.walls);
+                for i in 0..4 {
+                    let p1 = quad[i];
+                    let p2 = quad[(i + 1) % 4];
+                    dxf_line(
+                        &mut dxf,
+                        "WALLS",
+                        bx + sb_l + p1.0,
+                        y_cad(sb_f + p1.1),
+                        bx + sb_l + p2.0,
+                        y_cad(sb_f + p2.1),
+                    );
+                }
             }
         }
     }

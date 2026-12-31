@@ -420,6 +420,9 @@ pub fn render_svg(b: &Building, out_path: &str) {
     }
 
     svg.push_str("</svg>");
+    if let Some(p) = std::path::Path::new(out_path).parent() {
+        let _ = fs::create_dir_all(p);
+    }
     fs::write(out_path, svg).expect("Failed to write SVG");
     println!("Compiled 2D plan ({} levels) -> {out_path}", b.levels.len());
 }
@@ -436,7 +439,7 @@ pub fn export_schedule_csv(b: &Building, out_path: &str) {
             ));
         }
         for w in &lvl.walls {
-            let len = ((w.x2 - w.x1).powi(2) + (w.y2 - w.y1).powi(2)).sqrt();
+            let len = crate::csg::wall_arc_length(w);
             let vol = len * w.thickness_m * w.height_m;
             csv.push_str(&format!(
                 "Wall,{},{},{} ({}),{:.2},{:.3},{:.2} m3\n",
@@ -464,6 +467,9 @@ pub fn export_schedule_csv(b: &Building, out_path: &str) {
         }
     }
 
+    if let Some(p) = std::path::Path::new(out_path).parent() {
+        let _ = fs::create_dir_all(p);
+    }
     fs::write(out_path, csv).expect("Failed to write schedule CSV");
     println!("Compiled BIM Schedule -> {out_path}");
 }
