@@ -1,12 +1,16 @@
 {
   "name": "shilp-lang",
   "displayName": "Shilp (.slp) Architecture Language",
-  "description": "Syntax highlighting and LSP support for Shilp (.slp) architectural & general-purpose code",
-  "version": "0.1.0",
+  "description": "Syntax highlighting, LSP diagnostics/hover, and one-click terminal Run/Build buttons for Shilp (.slp)",
+  "version": "0.2.0",
   "publisher": "shilp",
   "engines": { "vscode": "^1.75.0" },
   "categories": ["Programming Languages"],
-  "activationEvents": ["onLanguage:shilp"],
+  "activationEvents": [
+    "onLanguage:shilp",
+    "onCommand:shilp.runFile",
+    "onCommand:shilp.buildFile"
+  ],
   "main": "./extension.js",
   "contributes": {
     "languages": [{
@@ -20,13 +24,46 @@
       "scopeName": "source.slp",
       "path": "./syntaxes/shilp.tmLanguage.json"
     }],
+    "commands": [
+      {
+        "command": "shilp.runFile",
+        "title": "Run Shilp File in Terminal",
+        "icon": "$(play)"
+      },
+      {
+        "command": "shilp.buildFile",
+        "title": "Build Shilp Building (.slp)",
+        "icon": "$(tools)"
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "shilp.runFile",
+          "when": "resourceExtname == .slp",
+          "group": "navigation@1"
+        },
+        {
+          "command": "shilp.buildFile",
+          "when": "resourceExtname == .slp",
+          "group": "navigation@2"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "shilp.runFile",
+          "when": "resourceExtname == .slp",
+          "group": "navigation@0"
+        }
+      ]
+    },
     "configuration": {
       "title": "Shilp",
       "properties": {
         "shilp.lsp.path": {
           "type": "string",
           "default": "shilp",
-          "description": "Path to the shilp compiler binary for LSP diagnostics and hover."
+          "description": "Path to the shilp compiler binary for Run, Build, LSP diagnostics, and hover."
         }
       }
     }

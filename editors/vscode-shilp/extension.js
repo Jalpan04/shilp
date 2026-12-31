@@ -1,11 +1,77 @@
 const { spawn } = require("child_process");
+const fs = require("fs");
+const path = require("path");
 const vscode = require("vscode");
 
 let proc = null;
 let diagCollection = null;
+let shilpTerminal = null;
 let pending = new Map();
 let nextId = 1;
 let buf = Buffer.alloc(0);
+
+function resolveShilpBin() {
+  const cfg = vscode.workspace.getConfiguration("shilp");
+  const configured = cfg.get("lsp.path", "shilp");
+  if (configured && configured !== "shilp" && fs.existsSync(configured)) {
+    return configured;
+  }
+  const folders = vscode.workspace.workspaceFolders || [];
+  for (const f of folders) {
+    const candidates = [
+      path.join(f.uri.fsPath, "target", "debug", "shilp.exe"),
+      path.join(f.uri.fsPath, "target", "release", "shilp.exe"),
+      path.join(f.uri.fsPath, "Project 3", "shilp", "target", "debug", "shilp.exe"),
+      path.join(f.uri.fsPath, "Project 3", "shilp", "target", "release", "shilp.exe"),
+      path.join(f.uri.fsPath, "target", "debug", "shilp"),
+      path.join(f.uri.fsPath, "target", "release", "shilp")
+    ];
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+  }
+  return configured || "shilp";
+}
+
+function getShilpTerminal() {
+  if (shilpTerminal && shilpTerminal.exitStatus === undefined) {
+    return shilpTerminal;
+  }
+  shilpTerminal = vscode.window.createTerminal("Shilp");
+  return shilpTerminal;
+}
+
+function formatCmd(bin, subcmd, filePath) {
+  const isWin = process.platform === "win32";
+  const shell = (vscode.env.shell || "").toLowerCase();
+  const isPs = isWin && (shell.includes("powershell") || shell.includes("pwsh") || shell === "");
+  if (isPs) {
+    return `& "${bin}" ${subcmd} "${filePath}"`;
+  }
+  return `"${bin}" ${subcmd} "${filePath}"`;
+}
+
+async function runShilpSubcmd(subcmd, uri) {
+  const targetUri = uri || (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.uri);
+  if (!targetUri) {
+    vscode.window.showErrorMessage("Open a .slp file first.");
+    return;
+  }
+  const doc = await vscode.workspace.openTextDocument(targetUri);
+  if (doc.isDirty) await doc.save();
+  const bin = resolveShilpBin();
+  const term = getShilpTerminal();
+  term.show(true);
+  if (subcmd === "build") {
+    const dir = path.dirname(targetUri.fsPath);
+    const projectDir = path.basename(dir).toLowerCase() === "examples" ? path.dirname(dir) : dir;
+    const isWin = process.platform === "win32";
+    const shell = (vscode.env.shell || "").toLowerCase();
+    const isPs = isWin && (shell.includes("powershell") || shell.includes("pwsh") || shell === "");
+    term.sendText(isPs ? `Set-Location "${projectDir}"` : `cd "${projectDir}"`);
+  }
+  term.sendText(formatCmd(bin, subcmd, targetUri.fsPath));
+}
 
 function send(msg) {
   if (!proc || !proc.stdin.writable) return;
@@ -55,17 +121,22 @@ function request(method, params) {
 }
 
 function activate(context) {
-  const cfg = vscode.workspace.getConfiguration("shilp");
-  const bin = cfg.get("lsp.path", "shilp");
   diagCollection = vscode.languages.createDiagnosticCollection("shilp");
   context.subscriptions.push(diagCollection);
 
+  context.subscriptions.push(
+    vscode.commands.registerCommand("shilp.runFile", (uri) => runShilpSubcmd("run", uri)),
+    vscode.commands.registerCommand("shilp.buildFile", (uri) => runShilpSubcmd("build", uri))
+  );
+
   try {
+    const bin = resolveShilpBin();
     proc = spawn(bin, ["lsp"], { stdio: ["pipe", "pipe", "ignore"] });
     proc.stdout.on("data", handleData);
+    proc.on("error", () => { proc = null; });
     send({ jsonrpc: "2.0", id: nextId++, method: "initialize", params: { capabilities: {} } });
   } catch {
-    return;
+    proc = null;
   }
 
   context.subscriptions.push(
