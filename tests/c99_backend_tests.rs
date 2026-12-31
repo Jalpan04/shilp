@@ -42,7 +42,8 @@ fn c99_runtime_use_enum_loop_and_mkdir() {
         "WHILE_OK 3",
         "LOOP_MATCH 3",
         "FOR_GUARD for loop expects a List",
-        "MISSING_ARM Non-exhaustive match",
+        "LIT_MATCH two",
+        "CL5 15",
         "WRITE_NESTED ok",
         "ARENA_GROW 100 40",
     ] {
@@ -75,4 +76,17 @@ fn c99_rejects_match_arity_mismatch() {
     assert!(!res.status.success(), "expected failure on match arity mismatch");
     let out = String::from_utf8_lossy(&res.stdout);
     assert!(out.contains("Match arm arity mismatch"), "unexpected output:\n{out}");
+}
+
+#[test]
+fn c99_rejects_non_exhaustive_match_with_span() {
+    let compiler = shilp1_exe();
+    let _ = fs::create_dir_all("out/_c99_tests");
+    let res = Command::new(&compiler)
+        .args(["tests/c99_fixtures/non_exhaustive_match.slp", "out/_c99_tests/ne.c"])
+        .output()
+        .expect("failed to run shilp1.exe");
+    assert!(!res.status.success(), "expected failure on non-exhaustive match");
+    let out = String::from_utf8_lossy(&res.stdout);
+    assert!(out.contains("non_exhaustive_match.slp:") && out.contains("Green"), "unexpected output:\n{out}");
 }

@@ -54,13 +54,15 @@ catch err:
     caught = err
 print("FOR_GUARD", caught)
 
-let caught_match = "no"
-try:
-    match Idle:
-        OkVal(n) => print(n)
-catch err:
-    caught_match = err
-print("MISSING_ARM", caught_match)
+let lit_res = "none"
+match 2:
+    1 => lit_res = "one"
+    2 => lit_res = "two"
+    _ => lit_res = "other"
+print("LIT_MATCH", lit_res)
+
+let sum5 = fn(a, b, c, d, e) => a + b + c + d + e
+print("CL5", sum5(1, 2, 3, 4, 5))
 
 let nested_path = "out/_c99_mkdir_test/deep/file.txt"
 write_file(nested_path, "ok")

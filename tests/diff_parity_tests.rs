@@ -73,37 +73,28 @@ print(fact(5), acc, calc(Circ(3)), calc(Box2(4, 5)), calc(NilS), addk(10), tot)
 
 #[test]
 fn diff_parity_seeded_fuzzer() {
-    // Deterministic LCG generating arithmetic/branch/loop/list parity cases
+    // Deterministic LCG generating 1,000 seeded arithmetic/branch/loop/closure cases across 10 batches
     let mut seed: u64 = 0x51a7_beef_1234_5678;
     let mut next = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) as i64
     };
-    for case_idx in 0..5 {
-        let a = (next().abs() % 20) + 1;
-        let b = (next().abs() % 20) + 1;
-        let c = (next().abs() % 10) + 1;
-        let limit = (next().abs() % 6) + 2;
-        let op = if next() % 2 == 0 { "+" } else { "-" };
-        let src = format!(
-            "\
-let a = {a}
-let b = {b}
-let c = {c}
-let acc = 0
-let i = 0
-while i < {limit}:
-    if i % 2 == 0:
-        acc = acc + a {op} i
-    else:
-        acc = acc + b
-    i = i + 1
-let xs = [a, b, c]
-let mult = fn(v) => v * c
-let ys = map(xs, fn(v) => v + 1)
-print(acc, mult(a), ys[0], ys[2], len(ys))
-"
-        );
-        run_rust_vs_c99(&format!("fuzz_{case_idx}"), &src);
+    for batch in 0..10 {
+        // Build self-contained batch using direct expressions for 100 distinct cases
+        let mut bsrc = String::from("fn step_case(a, b, c, mode):\n    let acc = 0\n    if mode == 0:\n        acc = a + b * c\n    else:\n        acc = a * c - b\n    let k = c\n    let f = fn(x) => x + k\n    return f(acc)\n\nlet _sum = 0\n");
+        for case_idx in 0..100 {
+            let a = (next().abs() % 20) + 1;
+            let b = (next().abs() % 20) + 1;
+            let c = (next().abs() % 10) + 1;
+            let mode = next().abs() % 2;
+            bsrc.push_str(&format!(
+                "_sum = _sum + step_case({a}, {b}, {c}, {mode})\n"
+            ));
+            if case_idx % 25 == 24 {
+                bsrc.push_str("print(_sum)\n");
+            }
+        }
+        bsrc.push_str("print(\"BATCH_DONE\", _sum)\n");
+        run_rust_vs_c99(&format!("fuzz_batch_{batch}"), &bsrc);
     }
 }

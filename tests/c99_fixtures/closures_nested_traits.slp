@@ -20,6 +20,7 @@ fn eval_outer(o):
         Wrap(Val(n)) => return n * 10
         Wrap(EmptyI) => return -1
         EmptyO => return 0
+        _ => return -99
 
 let k = 3
 let scale = fn(x) => x * k

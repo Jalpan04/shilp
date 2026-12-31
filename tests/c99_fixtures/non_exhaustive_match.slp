@@ -1,0 +1,9 @@
+enum Light:
+    Red
+    Yellow
+    Green
+
+fn stop(l):
+    match l:
+        Red => return 1
+        Yellow => return 2

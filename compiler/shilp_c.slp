@@ -15,6 +15,8 @@ fn lex(src):
     let stack = [0]
     let n = len(src)
     let i = 0
+    let line = 1
+    let line_start = 0
 
     while i < n:
         let indent = 0
@@ -25,6 +27,9 @@ fn lex(src):
             i = i + 1
         else if src[i] == "\r" or src[i] == "\n":
             while i < n and (src[i] == "\r" or src[i] == "\n"):
+                if src[i] == "\n":
+                    line = line + 1
+                    line_start = i + 1
                 i = i + 1
         else if src[i] == "#":
             while i < n and src[i] != "\n":
@@ -33,7 +38,7 @@ fn lex(src):
             let cur = stack[len(stack) - 1]
             if indent > cur:
                 push(stack, indent)
-                push(toks, ["INDENT", ""])
+                push(toks, ["INDENT", "", str(line), "1"])
             else:
                 while indent < stack[len(stack) - 1]:
                     let next_stack = []
@@ -42,10 +47,11 @@ fn lex(src):
                         push(next_stack, stack[k])
                         k = k + 1
                     stack = next_stack
-                    push(toks, ["DEDENT", ""])
+                    push(toks, ["DEDENT", "", str(line), "1"])
 
             while i < n and src[i] != "\n" and src[i] != "\r":
                 let c = src[i]
+                let col = i - line_start + 1
                 if c == " " or c == "\t":
                     i = i + 1
                 else if c == "#":
@@ -74,32 +80,34 @@ fn lex(src):
                             s = s + src[i]
                         i = i + 1
                     i = i + 1
-                    push(toks, ["STR", s])
+                    push(toks, ["STR", s, str(line), str(col)])
                 else if is_digit(c):
                     let ns = ""
                     while i < n and (is_digit(src[i]) or src[i] == "."):
                         ns = ns + src[i]
                         i = i + 1
-                    push(toks, ["NUM", ns])
+                    push(toks, ["NUM", ns, str(line), str(col)])
                 else if is_alpha(c):
                     let id = ""
                     while i < n and (is_alpha(src[i]) or is_digit(src[i])):
                         id = id + src[i]
                         i = i + 1
                     if id == "let" or id == "fn" or id == "return" or id == "if" or id == "else" or id == "while" or id == "for" or id == "in" or id == "and" or id == "or" or id == "not" or id == "true" or id == "false" or id == "break" or id == "continue" or id == "try" or id == "catch" or id == "struct" or id == "impl" or id == "use" or id == "null" or id == "enum" or id == "match" or id == "trait":
-                        push(toks, ["KW", id])
+                        push(toks, ["KW", id, str(line), str(col)])
                     else:
-                        push(toks, ["ID", id])
+                        push(toks, ["ID", id, str(line), str(col)])
                 else if i + 1 < n and ((c == "=" and src[i + 1] == "=") or (c == "=" and src[i + 1] == ">") or (c == "!" and src[i + 1] == "=") or (c == "<" and src[i + 1] == "=") or (c == ">" and src[i + 1] == "=") or (c == "|" and src[i + 1] == ">")):
-                    push(toks, ["OP", c + src[i + 1]])
+                    push(toks, ["OP", c + src[i + 1], str(line), str(col)])
                     i = i + 2
                 else:
-                    push(toks, ["OP", c])
+                    push(toks, ["OP", c, str(line), str(col)])
                     i = i + 1
-            push(toks, ["NL", ""])
+            push(toks, ["NL", "", str(line), str(i - line_start + 1)])
             if i < n and src[i] == "\r":
                 i = i + 1
             if i < n and src[i] == "\n":
+                line = line + 1
+                line_start = i + 1
                 i = i + 1
 
     while len(stack) > 1:
@@ -109,9 +117,14 @@ fn lex(src):
             push(next_stack, stack[k])
             k = k + 1
         stack = next_stack
-        push(toks, ["DEDENT", ""])
-    push(toks, ["EOF", ""])
+        push(toks, ["DEDENT", "", str(line), "1"])
+    push(toks, ["EOF", "", str(line), "1"])
     return toks
+
+fn fail_at(st, msg):
+    let tok = st["toks"][st["pos"]]
+    print("[Shilp-C Error]", st["file"] + ":" + tok[2] + ":" + tok[3] + ":", msg)
+    exit(1)
 
 fn peek_k(st):
     return st["toks"][st["pos"]][0]
@@ -486,16 +499,9 @@ fn gen_primary(st, pre):
                     adv(st)
             adv(st)
             if has(st["cur_locals"], v):
-                let ca0 = "slp_null()"
-                let ca1 = "slp_null()"
-                let ca2 = "slp_null()"
                 if len(args) > 0:
-                    ca0 = args[0]
-                if len(args) > 1:
-                    ca1 = args[1]
-                if len(args) > 2:
-                    ca2 = args[2]
-                return "slp_call_closure(v_" + v + ", " + str(len(args)) + ", " + ca0 + ", " + ca1 + ", " + ca2 + ")"
+                    return "slp_call_closure_n(v_" + v + ", " + str(len(args)) + ", " + join_list(args, ", ") + ")"
+                return "slp_call_closure_n(v_" + v + ", 0)"
             if has(st["structs"], v):
                 let sfields = st["structs"][v]
                 let stmp = next_tmp(st)
@@ -574,18 +580,19 @@ fn gen_primary(st, pre):
         st["cur_locals"] = saved_cl_l
         st["var_types"] = saved_vt_l
         st["try_envs"] = saved_te_l
-        let sig_p = ["SlpVal _env"]
-        for cp in cparams:
-            push(sig_p, "SlpVal v_" + cp)
-        let csig = "static SlpVal " + cl_name + "(" + join_list(sig_p, ", ") + ")"
+        let csig = "static SlpVal " + cl_name + "(SlpVal _env, SlpVal _args)"
         push(st["protos"], csig + ";")
-        push(st["fns"], csig + " {")
+        push(st["closures"], csig + " {")
+        let p_idx = 0
+        while p_idx < len(cparams):
+            push(st["closures"], "    SlpVal v_" + cparams[p_idx] + " = slp_get(_args, slp_num(" + str(p_idx) + "));")
+            p_idx = p_idx + 1
         for ck in caps:
-            push(st["fns"], "    SlpVal v_" + ck + " = slp_get(_env, slp_str(" + c_escape(ck) + "));")
+            push(st["closures"], "    SlpVal v_" + ck + " = slp_get(_env, slp_str(" + c_escape(ck) + "));")
         for cp_line in cl_pre:
-            push(st["fns"], "    " + cp_line)
-        push(st["fns"], "    return " + cl_expr + ";")
-        push(st["fns"], "}")
+            push(st["closures"], "    " + cp_line)
+        push(st["closures"], "    return " + cl_expr + ";")
+        push(st["closures"], "}")
         let env_tmp = next_tmp(st)
         push(pre, "SlpVal " + env_tmp + " = slp_map();")
         for ck in caps:
@@ -620,6 +627,11 @@ fn gen_primary(st, pre):
     return "slp_null()"
 
 fn parse_pat(st):
+    let pk = peek_k(st)
+    let pv = peek_v(st)
+    if pk == "NUM" or pk == "STR" or (pk == "KW" and (pv == "true" or pv == "false")):
+        adv(st)
+        return {"kind": pk, "name": pv, "args": []}
     let pname = adv(st)[1]
     let pargs = []
     if peek_k(st) == "OP" and peek_v(st) == "(":
@@ -630,25 +642,32 @@ fn parse_pat(st):
                 adv(st)
         if peek_k(st) == "OP" and peek_v(st) == ")":
             adv(st)
-    return {"name": pname, "args": pargs}
+    return {"kind": "ID", "name": pname, "args": pargs}
 
-fn gen_pat_check(st, pat, val_expr, binds_out, locals):
+fn gen_pat_check(st, pat, val_expr, binds_out, locals, seen_binds):
+    let pkind = pat["kind"]
     let pname = pat["name"]
     let pargs = pat["args"]
+    if pkind == "NUM":
+        return "slp_truthy(slp_eq(" + val_expr + ", slp_num(" + pname + ")))"
+    if pkind == "STR":
+        return "slp_truthy(slp_eq(" + val_expr + ", slp_str(" + c_escape(pname) + ")))"
+    if pkind == "KW" and pname == "true":
+        return "slp_truthy(slp_eq(" + val_expr + ", slp_bool(1)))"
+    if pkind == "KW" and pname == "false":
+        return "slp_truthy(slp_eq(" + val_expr + ", slp_bool(0)))"
     if pname == "_":
         return "1"
     if len(pargs) > 0:
         if not has(st["enums"], pname):
-            print("[Shilp-C Error] Unknown enum variant in match pattern:", pname)
-            exit(1)
+            fail_at(st, "Unknown enum variant in match pattern: " + pname)
         if str(len(pargs)) != st["enums"][pname][1]:
-            print("[Shilp-C Error] Match arm arity mismatch:", pname, "expects", st["enums"][pname][1], "got", str(len(pargs)))
-            exit(1)
+            fail_at(st, "Match arm arity mismatch: " + pname + " expects " + st["enums"][pname][1] + " got " + str(len(pargs)))
         let cond = "slp_truthy(slp_eq(slp_get(" + val_expr + ", slp_str(\"_tag\")), slp_str(" + c_escape(pname) + ")))"
         let fi = 0
         while fi < len(pargs):
             let sub_v = "slp_get(slp_get(" + val_expr + ", slp_str(\"_fields\")), slp_num(" + str(fi) + "))"
-            let sub_c = gen_pat_check(st, pargs[fi], sub_v, binds_out, locals)
+            let sub_c = gen_pat_check(st, pargs[fi], sub_v, binds_out, locals, seen_binds)
             if sub_c != "1":
                 cond = cond + " && (" + sub_c + ")"
             fi = fi + 1
@@ -656,11 +675,31 @@ fn gen_pat_check(st, pat, val_expr, binds_out, locals):
     if has(st["enums"], pname) and st["enums"][pname][1] == "0":
         return "slp_truthy(slp_eq(slp_get(" + val_expr + ", slp_str(\"_tag\")), slp_str(" + c_escape(pname) + ")))"
     if has(st["enums"], pname):
-        print("[Shilp-C Error] Match arm arity mismatch:", pname, "expects", st["enums"][pname][1], "got 0")
-        exit(1)
+        fail_at(st, "Match arm arity mismatch: " + pname + " expects " + st["enums"][pname][1] + " got 0")
+    if has(seen_binds, pname):
+        fail_at(st, "Duplicate pattern binding in match arm: " + pname)
+    seen_binds[pname] = true
     locals[pname] = true
     push(binds_out, "v_" + pname + " = " + val_expr + ";")
     return "1"
+
+fn pat_is_irrefutable(st, pat):
+    if pat["kind"] != "ID":
+        return false
+    let pn = pat["name"]
+    if pn == "_":
+        return true
+    if len(pat["args"]) > 0:
+        return false
+    if has(st["enums"], pn):
+        return false
+    return true
+
+fn pat_covers_variant(st, pat):
+    for pa in pat["args"]:
+        if not pat_is_irrefutable(st, pa):
+            return false
+    return true
 
 fn gen_block(st, locals, ind):
     adv(st)
@@ -681,7 +720,13 @@ fn gen_stmt(st, locals, out, ind):
     if k == "KW" and v == "trait":
         adv(st)
         let trname = adv(st)[1]
-        adv(st)
+        let supers = st["supertraits"]
+        if peek_k(st) == "OP" and peek_v(st) == ":":
+            adv(st)
+            if peek_k(st) == "ID":
+                supers[trname] = adv(st)[1]
+                if peek_k(st) == "OP" and peek_v(st) == ":":
+                    adv(st)
         adv(st)
         skip_nl(st)
         adv(st)
@@ -719,6 +764,8 @@ fn gen_stmt(st, locals, out, ind):
         skip_nl(st)
         adv(st)
         let en = st["enums"]
+        let ebt = st["enum_variants"]
+        let vlist = []
         while peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
             let vname = adv(st)[1]
             let arity = 0
@@ -735,15 +782,17 @@ fn gen_stmt(st, locals, out, ind):
                 if peek_k(st) == "OP" and peek_v(st) == ")":
                     adv(st)
             if has(en, vname) and en[vname][0] != ename:
-                print("[Shilp-C Error] Enum variant collision:", vname, "already defined in", en[vname][0], "and redeclared in", ename)
-                exit(1)
+                fail_at(st, "Enum variant collision: " + vname + " already defined in " + en[vname][0] + " and redeclared in " + ename)
             en[vname] = [ename, str(arity)]
+            push(vlist, vname)
             skip_nl(st)
         if peek_k(st) == "DEDENT":
             adv(st)
+        ebt[ename] = vlist
         return
     if k == "KW" and v == "match":
         adv(st)
+        let match_tok = st["toks"][st["pos"]]
         let pre = []
         let scrut = gen_expr(st, pre)
         for p in pre:
@@ -756,13 +805,24 @@ fn gen_stmt(st, locals, out, ind):
         adv(st)
         let arm_idx = 0
         let has_wild = false
+        let covered_v = {}
+        let matched_enum = ""
         while peek_k(st) != "DEDENT" and peek_k(st) != "EOF":
             let pat_node = parse_pat(st)
             if peek_k(st) == "OP" and peek_v(st) == "=>":
                 adv(st)
             let pbinds = []
-            let pcond = gen_pat_check(st, pat_node, mtmp, pbinds, locals)
-            if pat_node["name"] == "_":
+            let seen_b = {}
+            let pcond = gen_pat_check(st, pat_node, mtmp, pbinds, locals, seen_b)
+            if pat_node["kind"] == "ID" and pat_node["name"] == "_":
+                has_wild = true
+            else if pat_node["kind"] == "ID" and has(st["enums"], pat_node["name"]):
+                let e_name = st["enums"][pat_node["name"]][0]
+                if matched_enum == "":
+                    matched_enum = e_name
+                if pat_covers_variant(st, pat_node):
+                    covered_v[pat_node["name"]] = true
+            if pat_node["kind"] == "ID" and pat_node["name"] == "_":
                 has_wild = true
                 if arm_idx == 0:
                     push(out, ind + "if (1) {")
@@ -790,6 +850,14 @@ fn gen_stmt(st, locals, out, ind):
             skip_nl(st)
         if peek_k(st) == "DEDENT":
             adv(st)
+        if not has_wild and matched_enum != "" and has(st["enum_variants"], matched_enum):
+            let missing_vs = []
+            for ev in st["enum_variants"][matched_enum]:
+                if not has(covered_v, ev):
+                    push(missing_vs, ev)
+            if len(missing_vs) > 0:
+                print("[Shilp-C Error]", st["file"] + ":" + match_tok[2] + ":" + match_tok[3] + ":", "Non-exhaustive match on enum", matched_enum, "missing:", join_list(missing_vs, ", "))
+                exit(1)
         if arm_idx > 0:
             if not has_wild:
                 push(out, ind + "} else {")
@@ -853,7 +921,7 @@ fn gen_stmt(st, locals, out, ind):
         inc[upath] = true
         let usrc = read_file(upath)
         let utoks = lex(usrc)
-        let sub_st = {"toks": utoks, "pos": 0, "protos": st["protos"], "fns": st["fns"], "methods": st["methods"], "included": inc, "structs": st["structs"], "enums": st["enums"], "traits": st["traits"], "derives": st["derives"], "var_types": st["var_types"], "cur_locals": locals, "try_envs": st["try_envs"], "last_ctor": "", "last_struct": st["last_struct"], "tmp": st["tmp"]}
+        let sub_st = {"file": upath, "toks": utoks, "pos": 0, "protos": st["protos"], "closures": st["closures"], "fns": st["fns"], "methods": st["methods"], "included": inc, "structs": st["structs"], "enums": st["enums"], "enum_variants": st["enum_variants"], "traits": st["traits"], "supertraits": st["supertraits"], "derives": st["derives"], "var_types": st["var_types"], "cur_locals": locals, "try_envs": st["try_envs"], "last_ctor": "", "last_struct": st["last_struct"], "tmp": st["tmp"]}
         skip_nl(sub_st)
         while peek_k(sub_st) != "EOF":
             gen_stmt(sub_st, locals, out, ind)
@@ -1023,13 +1091,17 @@ fn gen_stmt(st, locals, out, ind):
         if peek_k(st) == "DEDENT":
             adv(st)
         if tr_opt != "":
-            if not has(st["traits"], tr_opt):
-                print("[Shilp-C Error] Unknown trait:", tr_opt)
-                exit(1)
-            for req in st["traits"][tr_opt]:
-                if not has(impl_seen, req):
-                    print("[Shilp-C Error] Impl", tname, "for", tr_opt, "missing required method:", req)
-                    exit(1)
+            let check_tr = tr_opt
+            while check_tr != "":
+                if not has(st["traits"], check_tr):
+                    fail_at(st, "Unknown trait: " + check_tr)
+                for req in st["traits"][check_tr]:
+                    if not has(impl_seen, req):
+                        fail_at(st, "Impl " + tname + " for " + tr_opt + " missing required method: " + req)
+                if has(st["supertraits"], check_tr):
+                    check_tr = st["supertraits"][check_tr]
+                else:
+                    check_tr = ""
         return
     if k == "KW" and v == "let":
         adv(st)
@@ -1309,7 +1381,7 @@ fn compile_to_c(in_path, out_path):
     let toks = lex(src)
     let main_lines = []
     let main_locals = {}
-    let st = {"toks": toks, "pos": 0, "protos": [], "fns": [], "methods": [], "included": {}, "structs": {}, "enums": {}, "traits": {}, "derives": {}, "var_types": {}, "cur_locals": main_locals, "try_envs": [], "last_ctor": "", "last_struct": "", "tmp": 0}
+    let st = {"file": in_path, "toks": toks, "pos": 0, "protos": [], "closures": [], "fns": [], "methods": [], "included": {}, "structs": {}, "enums": {}, "enum_variants": {}, "traits": {}, "supertraits": {}, "derives": {}, "var_types": {}, "cur_locals": main_locals, "try_envs": [], "last_ctor": "", "last_struct": "", "tmp": 0}
     skip_nl(st)
     while peek_k(st) != "EOF":
         gen_stmt(st, main_locals, main_lines, "    ")
@@ -1318,6 +1390,9 @@ fn compile_to_c(in_path, out_path):
     let c = "#include \"shilp_rt.h\"\n\n"
     for p in st["protos"]:
         c = c + p + "\n"
+    c = c + "\n"
+    for cl_f in st["closures"]:
+        c = c + cl_f + "\n"
     c = c + "\n"
     for f in st["fns"]:
         c = c + f + "\n"
