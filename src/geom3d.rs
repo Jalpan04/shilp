@@ -144,12 +144,14 @@ fn collect_openings(lvl: &Level, z_floor: f64) -> Vec<(f64, f64, f64, f64, f64)>
                     _ => None,
                 }
             }
+            DoorPlacement::OnWall { .. } => None,
         };
         if let Some((cx, cy)) = pt {
             ops.push((cx, cy, d.width_m, z_floor, z_floor + d.height_m));
         }
     }
     for win in &lvl.windows {
+        if win.wall_dir == "ON_WALL" { continue; }
         if let Some((cx, cy)) = lvl.rooms.iter().find(|r| r.name == win.room).and_then(|r| room_wall_mid(r, &win.wall_dir)) {
             ops.push((cx, cy, win.width_m, z_floor + win.sill_m, z_floor + win.sill_m + win.height_m));
         }
@@ -187,6 +189,39 @@ pub fn build_3d_solids(b: &Building) -> Vec<Solid3D> {
 
         // 2. Walls (extruded from z_floor to z_ceil with mitered corner joins, smooth arcs, and true 3D cutouts)
         for w in &lvl.walls {
+            // Check for explicit arc-length CSG openings attached directly via `on WallName`
+            let mut csg_ops: Vec<crate::csg::WallOpening> = Vec::new();
+            let w_arc_len = crate::csg::wall_arc_length(w);
+            for d in &lvl.doors {
+                if let DoorPlacement::OnWall { wall, offset_m } = &d.placement {
+                    if w.id == *wall || w.id.ends_with(&format!("_{}", wall)) {
+                        let off = offset_m.unwrap_or_else(|| ((w_arc_len - d.width_m) * 0.5).max(0.0));
+                        csg_ops.push(crate::csg::WallOpening {
+                            id: d.name.clone(),
+                            offset_m: off,
+                            width_m: d.width_m,
+                            sill_m: 0.0,
+                            height_m: d.height_m,
+                        });
+                    }
+                }
+            }
+            for win in &lvl.windows {
+                if win.wall_dir == "ON_WALL" && (w.id == win.room || w.id.ends_with(&format!("_{}", win.room))) {
+                    let off = win.wall_offset_m.unwrap_or_else(|| ((w_arc_len - win.width_m) * 0.5).max(0.0));
+                    csg_ops.push(crate::csg::WallOpening {
+                        id: win.name.clone(),
+                        offset_m: off,
+                        width_m: win.width_m,
+                        sill_m: win.sill_m,
+                        height_m: win.height_m,
+                    });
+                }
+            }
+            if !csg_ops.is_empty() {
+                solids.extend(crate::csg::subtract_openings(w, &lvl.name, z_floor, &csg_ops));
+                continue;
+            }
             let half_t = w.thickness_m / 2.0;
             if w.bulge.abs() <= 1e-4 {
                 let (dx, dy) = (w.x2 - w.x1, w.y2 - w.y1);
@@ -285,15 +320,20 @@ pub fn build_3d_solids(b: &Building) -> Vec<Solid3D> {
             } else {
                 wall_miter_quad(w, &lvl.walls).to_vec()
             };
-            let (min_x, max_x) = if (w.x1 - w.x2).abs() < 1e-4 {
-                (w.x1 - half_t, w.x1 + half_t)
+            let (min_x, max_x, min_y, max_y) = if !poly.is_empty() {
+                (
+                    poly.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
+                    poly.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
+                    poly.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
+                    poly.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
+                )
             } else {
-                (w.x1.min(w.x2) - half_t, w.x1.max(w.x2) + half_t)
-            };
-            let (min_y, max_y) = if (w.y1 - w.y2).abs() < 1e-4 {
-                (w.y1 - half_t, w.y1 + half_t)
-            } else {
-                (w.y1.min(w.y2) - half_t, w.y1.max(w.y2) + half_t)
+                (
+                    w.x1.min(w.x2) - half_t,
+                    w.x1.max(w.x2) + half_t,
+                    w.y1.min(w.y2) - half_t,
+                    w.y1.max(w.y2) + half_t,
+                )
             };
 
             solids.push(Solid3D {

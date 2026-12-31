@@ -95,6 +95,7 @@ pub struct Requirement {
 pub enum DoorPlacement {
     Between(String, String),
     ExteriorWall(String, String),
+    OnWall { wall: String, offset_m: Option<f64> },
 }
 
 #[allow(dead_code)]
@@ -248,6 +249,7 @@ pub struct Window {
     pub sill_m: f64,
     pub room: String,
     pub wall_dir: String,
+    pub wall_offset_m: Option<f64>,
     pub span: Range<usize>,
 }
 

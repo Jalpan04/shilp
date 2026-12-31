@@ -333,11 +333,48 @@ pub fn render_svg(b: &Building, out_path: &str) {
                         let rx = origin_x + r.x * scale;
                         let ry = origin_y + r.y * scale;
                         let rw = r.width_m * scale;
-                        if dir == "North" {
-                            let mx = rx + rw / 2.0;
-                            svg.push_str(&format!(r##"<line x1="{}" y1="{ry}" x2="{}" y2="{ry}" stroke="#ffffff" stroke-width="10"/>"##, mx - dw / 2.0, mx + dw / 2.0));
-                            svg.push_str(&format!(r##"<path d="M {} {ry} A {dw} {dw} 0 0 1 {} {}" fill="none" stroke="#16a34a" stroke-width="2"/>"##, mx - dw / 2.0, mx + dw / 2.0, ry + dw));
+                        let rd = r.depth_m * scale;
+                        match dir.as_str() {
+                            "North" => {
+                                let mx = rx + rw / 2.0;
+                                svg.push_str(&format!(r##"<line x1="{}" y1="{ry}" x2="{}" y2="{ry}" stroke="#ffffff" stroke-width="10"/>"##, mx - dw / 2.0, mx + dw / 2.0));
+                                svg.push_str(&format!(r##"<path d="M {} {ry} A {dw} {dw} 0 0 1 {} {}" fill="none" stroke="#16a34a" stroke-width="2"/>"##, mx - dw / 2.0, mx + dw / 2.0, ry + dw));
+                            }
+                            "South" => {
+                                let mx = rx + rw / 2.0;
+                                let sy = ry + rd;
+                                svg.push_str(&format!(r##"<line x1="{}" y1="{sy}" x2="{}" y2="{sy}" stroke="#ffffff" stroke-width="10"/>"##, mx - dw / 2.0, mx + dw / 2.0));
+                                svg.push_str(&format!(r##"<path d="M {} {sy} A {dw} {dw} 0 0 0 {} {}" fill="none" stroke="#16a34a" stroke-width="2"/>"##, mx - dw / 2.0, mx + dw / 2.0, sy - dw));
+                            }
+                            "West" => {
+                                let my = ry + rd / 2.0;
+                                svg.push_str(&format!(r##"<line x1="{rx}" y1="{}" x2="{rx}" y2="{}" stroke="#ffffff" stroke-width="10"/>"##, my - dw / 2.0, my + dw / 2.0));
+                                svg.push_str(&format!(r##"<path d="M {rx} {} A {dw} {dw} 0 0 0 {} {}" fill="none" stroke="#16a34a" stroke-width="2"/>"##, my - dw / 2.0, rx + dw, my + dw / 2.0));
+                            }
+                            "East" => {
+                                let ex = rx + rw;
+                                let my = ry + rd / 2.0;
+                                svg.push_str(&format!(r##"<line x1="{ex}" y1="{}" x2="{ex}" y2="{}" stroke="#ffffff" stroke-width="10"/>"##, my - dw / 2.0, my + dw / 2.0));
+                                svg.push_str(&format!(r##"<path d="M {ex} {} A {dw} {dw} 0 0 1 {} {}" fill="none" stroke="#16a34a" stroke-width="2"/>"##, my - dw / 2.0, ex - dw, my + dw / 2.0));
+                            }
+                            _ => {}
                         }
+                    }
+                }
+                DoorPlacement::OnWall { wall, offset_m } => {
+                    if let Some(w) = lvl.walls.iter().find(|w| w.id == *wall || w.id.ends_with(&format!("_{}", wall))) {
+                        let len = crate::csg::wall_arc_length(w).max(1e-6);
+                        let off = offset_m.unwrap_or_else(|| ((len - d.width_m) * 0.5).max(0.0));
+                        let ((x0, y0), _) = crate::csg::wall_point_at(w, off / len);
+                        let ((x1, y1), _) = crate::csg::wall_point_at(w, (off + d.width_m) / len);
+                        svg.push_str(&format!(
+                            r##"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#ffffff" stroke-width="10"/>"##,
+                            origin_x + x0 * scale, origin_y + y0 * scale, origin_x + x1 * scale, origin_y + y1 * scale
+                        ));
+                        svg.push_str(&format!(
+                            r##"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#16a34a" stroke-width="2"/>"##,
+                            origin_x + x0 * scale, origin_y + y0 * scale, origin_x + x1 * scale, origin_y + y1 * scale
+                        ));
                     }
                 }
             }

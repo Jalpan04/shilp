@@ -743,7 +743,7 @@ pub fn call_stdlib(name: &str, args: Vec<Value>) -> Option<Result<Value, String>
                 let wname = format!("Win{}", lvl.windows.len() + 1);
                 lvl.windows.push(Window {
                     name: wname, width_m: 1.5, height_m: 1.4, sill_m: 0.9,
-                    room: rname, wall_dir: dir, span: 0..0,
+                    room: rname, wall_dir: dir, wall_offset_m: None, span: 0..0,
                 });
             }
             Ok(Value::Null)

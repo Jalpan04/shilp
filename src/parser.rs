@@ -244,16 +244,20 @@ impl<'a> Parser<'a> {
                     DoorPlacement::Between(a, b)
                 } else if self.peek().kind == TokenKind::On {
                     self.advance();
-                    let (room, _) = self.expect_ident_or_kw("Expected room name")?;
-                    self.expect(TokenKind::Dot, "Expected '.'")?;
-                    self.expect(TokenKind::Wall, "Expected 'wall'")?;
-                    self.expect(TokenKind::LParen, "Expected '('")?;
-                    let (dir, _) = self.expect_ident_or_kw("Expected wall direction")?;
-                    self.expect(TokenKind::RParen, "Expected ')'")?;
-                    DoorPlacement::ExteriorWall(room, dir)
+                    let (target, _) = self.expect_ident_or_kw("Expected room or wall name")?;
+                    if self.peek().kind == TokenKind::Dot {
+                        self.advance();
+                        self.expect(TokenKind::Wall, "Expected 'wall'")?;
+                        self.expect(TokenKind::LParen, "Expected '('")?;
+                        let (dir, _) = self.expect_ident_or_kw("Expected wall direction")?;
+                        self.expect(TokenKind::RParen, "Expected ')'")?;
+                        DoorPlacement::ExteriorWall(target, dir)
+                    } else {
+                        DoorPlacement::OnWall { wall: target, offset_m: None }
+                    }
                 } else {
                     let s = self.peek().span.clone();
-                    self.error("Expected 'between RoomA, RoomB' or 'on Room.wall(Dir)'", s);
+                    self.error("Expected 'between RoomA, RoomB', 'on Room.wall(Dir)', or 'on WallName'", s);
                     return Err(());
                 };
                 Ok(Stmt::Door { name, args, placement, span: start..self.peek().span.start })
@@ -262,14 +266,19 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let (name, _) = self.expect_ident_or_kw("Expected window name")?;
                 let args = self.parse_args()?;
-                self.expect(TokenKind::On, "Expected 'on Room.wall(Direction)'")?;
-                let (room, _) = self.expect_ident_or_kw("Expected room name")?;
-                self.expect(TokenKind::Dot, "Expected '.'")?;
-                self.expect(TokenKind::Wall, "Expected 'wall'")?;
-                self.expect(TokenKind::LParen, "Expected '('")?;
-                let (wall_dir, _) = self.expect_ident_or_kw("Expected wall direction")?;
-                let end_p = self.expect(TokenKind::RParen, "Expected ')'")?;
-                Ok(Stmt::Window { name, args, room, wall_dir, span: start..end_p.span.end })
+                self.expect(TokenKind::On, "Expected 'on Room.wall(Direction)' or 'on WallName'")?;
+                let (room, end_sp) = self.expect_ident_or_kw("Expected room or wall name")?;
+                let (wall_dir, final_end) = if self.peek().kind == TokenKind::Dot {
+                    self.advance();
+                    self.expect(TokenKind::Wall, "Expected 'wall'")?;
+                    self.expect(TokenKind::LParen, "Expected '('")?;
+                    let (dir, _) = self.expect_ident_or_kw("Expected wall direction")?;
+                    let end_p = self.expect(TokenKind::RParen, "Expected ')'")?;
+                    (dir, end_p.span.end)
+                } else {
+                    ("ON_WALL".into(), end_sp.end)
+                };
+                Ok(Stmt::Window { name, args, room, wall_dir, span: start..final_end })
             }
             TokenKind::CurtainWall => {
                 self.advance();

@@ -1,5 +1,5 @@
 use crate::ast::{
-    AxisGrid, Balcony, Beam, BinOp, Building, Column, Cond, CurtainWall, Dim, Dome, Door, EvaluatedRule, Expr, Level,
+    AxisGrid, Balcony, Beam, BinOp, Building, Column, Cond, CurtainWall, Dim, Dome, Door, DoorPlacement, EvaluatedRule, Expr, Level,
     Quantity, Railing, Ramp, Requirement, Roof, Room, Site, Slab, SlabVoid, Stair, Stmt, TestResult, Waiver, WallSegment, Window,
 };
 use crate::lexer;
@@ -500,6 +500,7 @@ fn eval_stmt_list(
                 let mut extra_walls: Vec<WallSegment> = Vec::new();
                 let mut room_nodes: Vec<crate::solver::RoomNode> = Vec::new();
                 let mut room_explicit: Vec<(Option<f64>, Option<f64>)> = Vec::new();
+                let mut room_constraints: Vec<(String, Option<f64>, Option<f64>)> = Vec::new();
                 let mut doors = Vec::new();
                 let mut windows = Vec::new();
                 let mut curtain_walls = Vec::new();
@@ -526,6 +527,8 @@ fn eval_stmt_list(
                             let mut rel: Option<(String, String)> = None;
                             let mut explicit_x = None;
                             let mut explicit_y = None;
+                            let mut min_area: Option<f64> = None;
+                            let mut max_aspect: Option<f64> = None;
                             let mut points: Vec<(f64, f64)> = Vec::new();
 
                             for a in args {
@@ -551,7 +554,16 @@ fn eval_stmt_list(
                                     Some("left_of")  => if let Expr::Ident { name: t, .. } = a.val { rel = Some(("left_of".into(), t)); },
                                     Some("below")    => if let Expr::Ident { name: t, .. } = a.val { rel = Some(("below".into(), t)); },
                                     Some("above")    => if let Expr::Ident { name: t, .. } = a.val { rel = Some(("above".into(), t)); },
-                                    other => warn_unknown_arg(other, "room", &["width", "depth", "x", "y", "kind", "finish", "right_of", "left_of", "below", "above", "points"], a.span, file, src),
+                                    Some("min_area") => {
+                                        let q = eval_expr(&a.val, vars, file, src)?;
+                                        if q.dim != Dim::Area {
+                                            diag(file, src, "type.expected_area", &format!("Expected Area for min_area, got {:?}", q.dim), a.span);
+                                            return Err(());
+                                        }
+                                        min_area = Some(q.val);
+                                    }
+                                    Some("max_aspect") => max_aspect = Some(eval_expr(&a.val, vars, file, src)?.val),
+                                    other => warn_unknown_arg(other, "room", &["width", "depth", "x", "y", "kind", "finish", "right_of", "left_of", "below", "above", "points", "min_area", "max_aspect"], a.span, file, src),
                                 }
                             }
 
@@ -585,6 +597,9 @@ fn eval_stmt_list(
                                 rel: rel_node,
                             });
                             room_explicit.push((explicit_x, explicit_y));
+                            if min_area.is_some() || max_aspect.is_some() {
+                                room_constraints.push((name.clone(), min_area, max_aspect));
+                            }
                             rooms.push(Room { name, kind, finish, width_m, depth_m, x: 0.0, y: 0.0, points, span });
                         }
                         Stmt::Wall { name: w_name, args, .. } => {
@@ -658,19 +673,25 @@ fn eval_stmt_list(
                             let mut height_q = components.get("Door").and_then(|c| c.defaults.get("height").copied())
                                 .unwrap_or(Quantity { val: 2.1, dim: Dim::Length });
                             let mut material = String::from("TeakWood");
+                            let mut offset_m: Option<f64> = None;
                             for a in args {
                                 match a.key.as_deref() {
                                     Some("width") => width_q = eval_expr(&a.val, vars, file, src)?,
                                     Some("height") => height_q = eval_expr(&a.val, vars, file, src)?,
+                                    Some("offset") => offset_m = Some(expect_length(eval_expr(&a.val, vars, file, src)?, a.span, file, src)?),
                                     Some("material") => if let Expr::Ident { name: m, .. } = a.val { material = m; },
-                                    other => warn_unknown_arg(other, "door", &["width", "height", "material"], a.span, file, src),
+                                    other => warn_unknown_arg(other, "door", &["width", "height", "material", "offset"], a.span, file, src),
                                 }
                             }
+                            let final_placement = match placement {
+                                DoorPlacement::OnWall { wall, .. } => DoorPlacement::OnWall { wall, offset_m },
+                                other => other,
+                            };
                             let width_m = expect_length(width_q, span.clone(), file, src)?;
                             let height_m = expect_length(height_q, span.clone(), file, src)?;
                             check_component_contract("Door", "width", width_q, components, vars, &span, file, src)?;
                             check_component_contract("Door", "height", height_q, components, vars, &span, file, src)?;
-                            doors.push(Door { name, width_m, height_m, material, placement, span });
+                            doors.push(Door { name, width_m, height_m, material, placement: final_placement, span });
                         }
                         Stmt::Window { name, args, room, wall_dir, span } => {
                             let mut width_q = components.get("Window").and_then(|c| c.defaults.get("width").copied())
@@ -678,19 +699,21 @@ fn eval_stmt_list(
                             let mut height_q = components.get("Window").and_then(|c| c.defaults.get("height").copied())
                                 .unwrap_or(Quantity { val: 1.2, dim: Dim::Length });
                             let mut sill_q = Quantity { val: 0.9, dim: Dim::Length };
+                            let mut wall_offset_m: Option<f64> = None;
                             for a in args {
                                 match a.key.as_deref() {
                                     Some("width") => width_q = eval_expr(&a.val, vars, file, src)?,
                                     Some("height") => height_q = eval_expr(&a.val, vars, file, src)?,
                                     Some("sill") => sill_q = eval_expr(&a.val, vars, file, src)?,
-                                    other => warn_unknown_arg(other, "window", &["width", "height", "sill"], a.span, file, src),
+                                    Some("offset") => wall_offset_m = Some(expect_length(eval_expr(&a.val, vars, file, src)?, a.span, file, src)?),
+                                    other => warn_unknown_arg(other, "window", &["width", "height", "sill", "offset"], a.span, file, src),
                                 }
                             }
                             let width_m = expect_length(width_q, span.clone(), file, src)?;
                             let height_m = expect_length(height_q, span.clone(), file, src)?;
                             let sill_m = expect_length(sill_q, span.clone(), file, src)?;
                             check_component_contract("Window", "width", width_q, components, vars, &span, file, src)?;
-                            windows.push(Window { name, width_m, height_m, sill_m, room, wall_dir, span });
+                            windows.push(Window { name, width_m, height_m, sill_m, room, wall_dir, wall_offset_m, span });
                         }
                         Stmt::CurtainWall { name, args, room, wall_dir, span } => {
                             let mut gw = 1.2;
@@ -817,13 +840,52 @@ fn eval_stmt_list(
                     }
                 }
 
-                let solved = match crate::solver::solve_layout(&room_nodes) {
+                let mut solved = match crate::solver::solve_layout(&room_nodes) {
                     Ok(s) => s,
                     Err(msg) => {
-                        diag(file, src, "layout.solver_error", &msg, span);
+                        diag(file, src, "layout.solver_error", &msg, span.clone());
                         return Err(());
                     }
                 };
+                // Auto-pack unplaced rooms inside site buildable envelope when >= 2 are unplaced at origin
+                let unplaced_idxs: Vec<usize> = room_nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, n)| {
+                        matches!(n.rel, crate::solver::SpatialRel::Fixed { x, y } if x == 0.0 && y == 0.0)
+                            && room_explicit[*idx].0.is_none()
+                            && room_explicit[*idx].1.is_none()
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if unplaced_idxs.len() >= 2 {
+                    if let Some(site) = &building.site {
+                        let env_w = (site.width_m - site.setback_left - site.setback_right).max(1.0);
+                        let env_d = (site.depth_m - site.setback_front - site.setback_rear).max(1.0);
+                        let to_pack: Vec<(String, f64, f64)> = unplaced_idxs
+                            .iter()
+                            .map(|&i| (room_nodes[i].name.clone(), room_nodes[i].width, room_nodes[i].depth))
+                            .collect();
+                        match crate::solver::auto_pack_rooms(&to_pack, env_w, env_d) {
+                            Ok(packed) => {
+                                for (k, v) in packed {
+                                    solved.insert(k, v);
+                                }
+                            }
+                            Err(msg) => {
+                                diag(file, src, "layout.autopack_overflow", &msg, span.clone());
+                                return Err(());
+                            }
+                        }
+                    }
+                }
+                if !room_constraints.is_empty() {
+                    let errs = crate::solver::check_inequalities(&room_constraints, &solved);
+                    if let Some(first) = errs.first() {
+                        diag(file, src, "layout.constraint_violation", first, span);
+                        return Err(());
+                    }
+                }
                 for (r, (ex, ey)) in rooms.iter_mut().zip(room_explicit.into_iter()) {
                     if let Some(b) = solved.get(&r.name) {
                         r.x = ex.unwrap_or(b.x);

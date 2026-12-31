@@ -148,9 +148,22 @@ fn to_dto(b: &Building) -> BuildingDto {
                 }
                 DoorPlacement::ExteriorWall(rn, dir) => {
                     if let Some(r) = lvl.rooms.iter().find(|r| r.name == *rn) {
-                        if dir == "North" {
-                            doors.push(DoorDto { name: d.name.clone(), x: r.x + r.width_m / 2.0, y: r.y, width_m: d.width_m, orientation: "H".into(), is_exterior: true });
+                        match dir.as_str() {
+                            "North" => doors.push(DoorDto { name: d.name.clone(), x: r.x + r.width_m / 2.0, y: r.y, width_m: d.width_m, orientation: "H".into(), is_exterior: true }),
+                            "South" => doors.push(DoorDto { name: d.name.clone(), x: r.x + r.width_m / 2.0, y: r.y + r.depth_m, width_m: d.width_m, orientation: "H".into(), is_exterior: true }),
+                            "West"  => doors.push(DoorDto { name: d.name.clone(), x: r.x, y: r.y + r.depth_m / 2.0, width_m: d.width_m, orientation: "V".into(), is_exterior: true }),
+                            "East"  => doors.push(DoorDto { name: d.name.clone(), x: r.x + r.width_m, y: r.y + r.depth_m / 2.0, width_m: d.width_m, orientation: "V".into(), is_exterior: true }),
+                            _ => {}
                         }
+                    }
+                }
+                DoorPlacement::OnWall { wall, offset_m } => {
+                    if let Some(w) = lvl.walls.iter().find(|w| w.id == *wall || w.id.ends_with(&format!("_{}", wall))) {
+                        let len = crate::csg::wall_arc_length(w).max(1e-6);
+                        let off = offset_m.unwrap_or_else(|| ((len - d.width_m) * 0.5).max(0.0));
+                        let ((px, py), (tx, ty)) = crate::csg::wall_point_at(w, (off + d.width_m * 0.5) / len);
+                        let orient = if tx.abs() >= ty.abs() { "H" } else { "V" };
+                        doors.push(DoorDto { name: d.name.clone(), x: px, y: py, width_m: d.width_m, orientation: orient.into(), is_exterior: w.is_exterior });
                     }
                 }
             }

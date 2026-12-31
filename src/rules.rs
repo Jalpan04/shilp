@@ -23,6 +23,7 @@ fn compute_egress_distances(lvl: &Level) -> std::collections::HashMap<String, f6
                     adj.entry(b.clone()).or_default().push((a.clone(), w));
                 }
             }
+            DoorPlacement::OnWall { .. } => {}
         }
     }
 
@@ -126,6 +127,19 @@ pub fn check_rules(file: &str, src: &str, b: &Building) -> bool {
                         Report::build(ReportKind::Error, (file, d.span.clone()))
                             .with_code("type.disconnected_door")
                             .with_message(format!("Door '{}' cannot connect '{}' and '{}': they do not share a wall", d.name, ra, rb))
+                            .with_label(Label::new((file, d.span.clone())).with_color(Color::Red))
+                            .finish()
+                            .eprint((file, Source::from(src)))
+                            .unwrap();
+                    }
+                }
+                DoorPlacement::OnWall { wall, .. } => {
+                    let found = lvl.walls.iter().any(|w| w.id == *wall || w.id.ends_with(&format!("_{}", wall)));
+                    if !found {
+                        ok = false;
+                        Report::build(ReportKind::Error, (file, d.span.clone()))
+                            .with_code("type.invalid_door")
+                            .with_message(format!("Door '{}' references unknown wall '{}'", d.name, wall))
                             .with_label(Label::new((file, d.span.clone())).with_color(Color::Red))
                             .finish()
                             .eprint((file, Source::from(src)))
