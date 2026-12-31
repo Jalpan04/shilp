@@ -61,6 +61,7 @@ pub fn export_ifc(building: &Building, solids: &[Solid3D], out_path: &str) {
         );
 
         let mut contained_ids = Vec::new();
+        let mut last_wall_id: Option<usize> = None;
 
         for (i, s) in solids.iter().filter(|s| s.level == lvl.name).enumerate() {
             let dx = (s.x2 - s.x1).abs().max(0.01);
@@ -95,13 +96,25 @@ pub fn export_ifc(building: &Building, solids: &[Solid3D], out_path: &str) {
             let _ = writeln!(step, "#{}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{}));", prod_shape_id, shape_id);
 
             if ifc_class == "IFCWINDOW" {
-                let open_id = next_id;
-                let fill_id = next_id + 1;
-                next_id += 2;
+                let open_pt_id = next_id;
+                let open_place_id = next_id + 1;
+                let open_rect_id = next_id + 2;
+                let open_ext_id = next_id + 3;
+                let open_shape_id = next_id + 4;
+                let open_prod_shape_id = next_id + 5;
+                let open_id = next_id + 6;
+                let fill_id = next_id + 7;
+                next_id += 8;
+                let _ = writeln!(step, "#{}=IFCCARTESIANPOINT(({:.4},{:.4},{:.4}));", open_pt_id, cx, cy, s.z1);
+                let _ = writeln!(step, "#{}=IFCAXIS2PLACEMENT3D(#{},#13,#14);", open_place_id, open_pt_id);
+                let _ = writeln!(step, "#{}=IFCRECTANGLEPROFILEDEF(.AREA.,$,$,{:.4},{:.4});", open_rect_id, dx, dy);
+                let _ = writeln!(step, "#{}=IFCEXTRUDEDAREASOLID(#{},#11,#13,{:.4});", open_ext_id, open_rect_id, dz);
+                let _ = writeln!(step, "#{}=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#{}));", open_shape_id, open_ext_id);
+                let _ = writeln!(step, "#{}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{}));", open_prod_shape_id, open_shape_id);
                 let _ = writeln!(
                     step,
                     "#{}=IFCOPENINGELEMENT('{}',$,'Opening_{}',$,$,#{},#{},$);",
-                    open_id, make_guid(3000 + s_idx * 500 + i), s.id, place_id, prod_shape_id
+                    open_id, make_guid(3000 + s_idx * 500 + i), s.id, open_place_id, open_prod_shape_id
                 );
                 let _ = writeln!(
                     step,
@@ -119,6 +132,15 @@ pub fn export_ifc(building: &Building, solids: &[Solid3D], out_path: &str) {
                     "#{}=IFCRELFILLSELEMENT('{}',$,$,$,#{},#{});",
                     fill_id, make_guid(4000 + s_idx * 500 + i), open_id, elem_id
                 );
+                if let Some(wid) = last_wall_id {
+                    let void_rel_id = next_id;
+                    next_id += 1;
+                    let _ = writeln!(
+                        step,
+                        "#{}=IFCRELVOIDSELEMENT('{}',$,$,$,#{},#{});",
+                        void_rel_id, make_guid(4500 + s_idx * 500 + i), wid, open_id
+                    );
+                }
             } else {
                 let _ = writeln!(
                     step,
@@ -131,6 +153,7 @@ pub fn export_ifc(building: &Building, solids: &[Solid3D], out_path: &str) {
                     prod_shape_id
                 );
                 if ifc_class == "IFCWALL" {
+                    last_wall_id = Some(elem_id);
                     let pset_rel_id = next_id;
                     let mat_rel_id = next_id + 1;
                     next_id += 2;

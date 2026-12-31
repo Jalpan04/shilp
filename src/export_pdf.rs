@@ -1,4 +1,4 @@
-use crate::ast::Building;
+use crate::ast::{Building, Level};
 use std::fmt::Write;
 use std::fs;
 
@@ -6,9 +6,7 @@ fn pdf_esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
 }
 
-/// Exports an annotated A2 landscape (1684 x 1191 pt) vector PDF 1.4 drawing sheet
-/// with border, title block, north arrow, scale bar, plan walls/rooms, and schedules.
-pub fn export_pdf_sheet(building: &Building, out_path: &str) {
+fn render_level_stream(building: &Building, lvl: Option<&Level>, page_idx: usize, page_total: usize) -> String {
     let page_w = 1684.0f64;
     let page_h = 1191.0f64;
     let mut s = String::new();
@@ -24,7 +22,7 @@ pub fn export_pdf_sheet(building: &Building, out_path: &str) {
     let tb_h = 150.0;
     let _ = writeln!(s, "1.0 w {} {} {} {} re S", tb_x, tb_y, tb_w, tb_h);
     let _ = writeln!(s, "BT /F1 18 Tf {} {} Td ({}) Tj ET", tb_x + 16.0, tb_y + 118.0, pdf_esc(&building.name));
-    let _ = writeln!(s, "BT /F1 11 Tf {} {} Td (SHILP A2 ARCHITECTURAL SHEET  |  SCALE 1:100) Tj ET", tb_x + 16.0, tb_y + 92.0);
+    let _ = writeln!(s, "BT /F1 11 Tf {} {} Td (SHILP A2 SHEET {}/{}  |  SCALE 1:100) Tj ET", tb_x + 16.0, tb_y + 92.0, page_idx + 1, page_total);
     let total_area: f64 = building.levels.iter().flat_map(|l| &l.rooms).map(|r| r.area_m2()).sum();
     let total_doors: usize = building.levels.iter().map(|l| l.doors.len()).sum();
     let total_wins: usize = building.levels.iter().map(|l| l.windows.len()).sum();
@@ -42,20 +40,22 @@ pub fn export_pdf_sheet(building: &Building, out_path: &str) {
     // Scale bar (bottom-left)
     let sb_x = 80.0;
     let sb_y = 70.0;
-    let ppm = 28.0; // points per meter (~1:100 on A2)
+    let ppm = 28.0;
     let _ = writeln!(s, "1.0 w {} {} {} 8 re S", sb_x, sb_y, ppm * 5.0);
     let _ = writeln!(s, "0 0 0 rg {} {} {} 8 re f", sb_x, sb_y, ppm);
     let _ = writeln!(s, "{} {} {} 8 re f", sb_x + ppm * 2.0, sb_y, ppm);
     let _ = writeln!(s, "{} {} {} 8 re f", sb_x + ppm * 4.0, sb_y, ppm);
     let _ = writeln!(s, "BT /F1 9 Tf {} {} Td (0   1   2   3   4   5 m) Tj ET", sb_x, sb_y + 14.0);
 
-    // Render first level plan (left/center) + door/window schedule (right)
-    if let Some(lvl) = building.levels.first() {
+    if let Some(lvl) = lvl {
         let ox = 110.0;
         let oy = 250.0;
-        let _ = writeln!(s, "0 0 0 rg BT /F1 14 Tf {} {} Td (PLAN: {}  [elev {:.2}m, h {:.2}m]) Tj ET", ox, page_h - 90.0, pdf_esc(&lvl.name), lvl.elevation_m, lvl.height_m);
+        let _ = writeln!(
+            s,
+            "0 0 0 rg BT /F1 14 Tf {} {} Td (PLAN: {}  [elev {:.2}m, h {:.2}m]) Tj ET",
+            ox, page_h - 90.0, pdf_esc(&lvl.name), lvl.elevation_m, lvl.height_m
+        );
 
-        // Compute bounds
         let max_y = lvl.rooms.iter().map(|r| r.y + r.depth_m).fold(10.0, f64::max);
         let max_x = lvl.rooms.iter().map(|r| r.x + r.width_m).fold(10.0, f64::max);
         let scale = ((page_w - 600.0) / max_x).min((page_h - 380.0) / max_y).min(42.0).max(12.0);
@@ -69,7 +69,6 @@ pub fn export_pdf_sheet(building: &Building, out_path: &str) {
             let _ = writeln!(s, "0.6 w 0.1 0.1 0.1 RG {} {} {} {} re S", rx, ry, rw, rh);
             let _ = writeln!(s, "0 0 0 rg BT /F1 9 Tf {} {} Td ({} [{:.1} m2]) Tj ET", rx + 6.0, ry + rh * 0.5, pdf_esc(&r.name), r.area_m2());
         }
-        // Walls
         for w in &lvl.walls {
             let x1 = ox + w.x1 * scale;
             let y1 = oy + (max_y - w.y1) * scale;
@@ -77,7 +76,7 @@ pub fn export_pdf_sheet(building: &Building, out_path: &str) {
             let y2 = oy + (max_y - w.y2) * scale;
             let _ = writeln!(s, "{:.2} w 0.05 0.05 0.08 RG {:.2} {:.2} m {:.2} {:.2} l S", (w.thickness_m * scale).max(1.8), x1, y1, x2, y2);
         }
-        // Schedule table (right column)
+
         let sx = page_w - 420.0;
         let mut sy = page_h - 210.0;
         let _ = writeln!(s, "0 0 0 rg BT /F1 12 Tf {} {} Td (OPENINGS SCHEDULE) Tj ET", sx, sy);
@@ -93,19 +92,40 @@ pub fn export_pdf_sheet(building: &Building, out_path: &str) {
             sy -= 14.0;
         }
     }
+    s
+}
 
-    // Wrap into minimal valid PDF 1.4
+/// Exports a multi-page A2 landscape (1684 x 1191 pt) vector PDF 1.4 drawing set
+/// with one sheet per building level, border, title block, north arrow, scale bar, and schedules.
+pub fn export_pdf_sheet(building: &Building, out_path: &str) {
+    let page_w = 1684;
+    let page_h = 1191;
+    let count = building.levels.len().max(1);
+
+    let mut objs: Vec<String> = Vec::new();
+    // 1: Catalog, 2: Pages, 3: Font
+    let kids: Vec<String> = (0..count).map(|i| format!("{} 0 R", 4 + i * 2)).collect();
+    objs.push("1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_string());
+    objs.push(format!("2 0 obj << /Type /Pages /Kids [{}] /Count {} >> endobj\n", kids.join(" "), count));
+    objs.push("3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n".to_string());
+
+    for i in 0..count {
+        let page_id = 4 + i * 2;
+        let stream_id = page_id + 1;
+        let stream = render_level_stream(building, building.levels.get(i), i, count);
+        objs.push(format!(
+            "{} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >> endobj\n",
+            page_id, page_w, page_h, stream_id
+        ));
+        objs.push(format!(
+            "{} 0 obj << /Length {} >> stream\n{}endstream endobj\n",
+            stream_id, stream.len(), stream
+        ));
+    }
+
     let mut pdf = Vec::new();
     let mut offsets = vec![0usize];
     pdf.extend_from_slice(b"%PDF-1.4\n");
-
-    let objs = [
-        "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_string(),
-        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_string(),
-        format!("3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n", page_w as i32, page_h as i32),
-        "4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n".to_string(),
-        format!("5 0 obj << /Length {} >> stream\n{}endstream endobj\n", s.len(), s),
-    ];
     for o in &objs {
         offsets.push(pdf.len());
         pdf.extend_from_slice(o.as_bytes());
