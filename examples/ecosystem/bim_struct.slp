@@ -1,0 +1,6 @@
+enum Kind:
+    Column
+    Beam
+
+fn member_vol(w, d, h):
+    return unit_volume_box(w, d, h, "mm")

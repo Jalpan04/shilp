@@ -1,0 +1,29 @@
+let log_path = path_normalize("examples//ecosystem/./sub/../sample.log")
+let base = path_basename(log_path)
+let ext = path_ext(log_path)
+let content = fs_read_text(log_path)
+let lines = split(content, "\n")
+
+let info_n = 0
+let warn_n = 0
+let err_n = 0
+for raw in lines:
+    let line = str_trim(raw)
+    if line == "" or str_starts_with(line, "#"):
+        continue
+    if str_starts_with(line, "INFO"):
+        info_n = info_n + 1
+    else if str_starts_with(line, "WARN"):
+        warn_n = warn_n + 1
+    else if str_starts_with(line, "ERROR"):
+        err_n = err_n + 1
+
+let missing_caught = false
+try:
+    let _x = fs_read_text("examples/ecosystem/does_not_exist.log")
+catch err:
+    missing_caught = str_contains(err, "fs_read_text")
+
+print("LOG_META", base, ext)
+print("LOG_COUNTS", info_n, warn_n, err_n)
+print("LOG_ERR_CAUGHT", missing_caught)

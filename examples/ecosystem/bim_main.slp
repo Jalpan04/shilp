@@ -1,0 +1,29 @@
+use "examples/ecosystem/bim_rooms.slp" as rm
+use "examples/ecosystem/bim_struct.slp" as st
+
+fn room_label(k):
+    match k:
+        rm.Living => return "Living"
+        rm.Bedroom => return "Bedroom"
+        rm.Bath => return "Bath"
+
+fn struct_label(k):
+    match k:
+        st.Column => return "Column"
+        st.Beam => return "Beam"
+
+let a1 = rm.room_area(5, 4)
+let a2 = rm.room_area(4, 3.5)
+let v1 = st.member_vol(300, 300, 3200)
+let v2 = st.member_vol(230, 450, 5000)
+
+let csv = "Category,Name,Label,Qty\n"
+csv = csv + "Room,Hall," + room_label(rm.Living) + "," + str(a1) + "\n"
+csv = csv + "Room,Master," + room_label(rm.Bedroom) + "," + str(a2) + "\n"
+csv = csv + "Struct,C1," + struct_label(st.Column) + "," + str(v1) + "\n"
+csv = csv + "Struct,B1," + struct_label(st.Beam) + "," + str(v2) + "\n"
+
+fs_write_text("out/ecosystem/bim_schedule.csv", csv)
+print("BIM_ROOMS_M2", a1 + a2)
+print("BIM_STRUCT_M3", round(v1 * 1000) / 1000, round(v2 * 1000) / 1000)
+print("BIM_CSV_OK", fs_exists("out/ecosystem/bim_schedule.csv"))

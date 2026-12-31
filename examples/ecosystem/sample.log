@@ -1,0 +1,6 @@
+INFO boot ok
+  WARN slow query  
+ERROR disk full
+# comment line
+INFO ready
+ERROR timeout

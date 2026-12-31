@@ -1,0 +1,7 @@
+enum Kind:
+    Living
+    Bedroom
+    Bath
+
+fn room_area(w, d):
+    return unit_area_rect(w, d, "m")
