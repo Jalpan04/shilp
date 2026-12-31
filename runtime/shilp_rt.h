@@ -927,9 +927,10 @@ static void slp_js_emit(SlpVal v, char** buf, size_t* pos, size_t* cap, int dept
     else if (v.kind == SLP_BOOL) slp_js_buf_append(buf, pos, cap, v.as.boolean ? "true" : "false");
     else if (v.kind == SLP_NUM) {
         if (!isfinite(v.as.num)) { slp_throw(slp_str("json_stringify: non-finite number")); return; }
+        double norm = v.as.num == 0.0 ? 0.0 : v.as.num;
         char nb[64];
-        if (fabs(v.as.num - (double)(long long)v.as.num) < 1e-9 && fabs(v.as.num) < 1e15) snprintf(nb, sizeof(nb), "%lld", (long long)v.as.num);
-        else snprintf(nb, sizeof(nb), "%g", v.as.num);
+        if (fabs(norm - (double)(long long)norm) < 1e-9 && fabs(norm) < 1e15) snprintf(nb, sizeof(nb), "%lld", (long long)norm);
+        else snprintf(nb, sizeof(nb), "%g", norm);
         slp_js_buf_append(buf, pos, cap, nb);
     } else if (v.kind == SLP_STR) {
         slp_js_buf_append(buf, pos, cap, "\"");

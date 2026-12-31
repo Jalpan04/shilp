@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "pkg": "rates.json",
+      "version": "1.0.0",
+      "sha256": "86b3669de029a93dbb8df779006f815d1b9cc11ab0f0a86f56bef747cfdabc66",
+      "source": "local",
+      "dependencies": []
+    }
+  ]
+}

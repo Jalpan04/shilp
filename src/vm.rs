@@ -746,26 +746,44 @@ pub enum Flow {
 
 fn json_to_val(j: &serde_json::Value) -> Value { Value::Json(j.clone()) }
 
-fn val_to_json(v: &Value) -> serde_json::Value {
+fn val_to_json(v: &Value, depth: usize) -> Result<serde_json::Value, String> {
+    if depth > 64 {
+        return Err("json_stringify: max depth exceeded".into());
+    }
     match v {
-        Value::Null | Value::Closure(_, _, _) | Value::OptionNone => serde_json::Value::Null,
-        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::Null | Value::Closure(_, _, _) | Value::OptionNone => Ok(serde_json::Value::Null),
+        Value::Bool(b) => Ok(serde_json::Value::Bool(*b)),
         Value::Num(n) => {
-            if (n - n.round()).abs() < 1e-9 && n.abs() < 1e15 {
-                serde_json::json!(*n as i64)
+            if !n.is_finite() {
+                return Err("json_stringify: non-finite number".into());
+            }
+            let norm = if *n == 0.0 { 0.0 } else { *n };
+            if (norm - norm.round()).abs() < 1e-9 && norm.abs() < 1e15 {
+                Ok(serde_json::json!(norm as i64))
             } else {
-                serde_json::json!(n)
+                Ok(serde_json::json!(norm))
             }
         }
-        Value::Str(s) => serde_json::Value::String(s.clone()),
-        Value::Json(j) => j.clone(),
-        Value::List(l) => serde_json::Value::Array(l.borrow().iter().map(val_to_json).collect()),
-        Value::Map(m) => {
-            let mut obj = serde_json::Map::new();
-            for (k, v) in m.borrow().iter() { obj.insert(k.clone(), val_to_json(v)); }
-            serde_json::Value::Object(obj)
+        Value::Str(s) => Ok(serde_json::Value::String(s.clone())),
+        Value::Json(j) => Ok(j.clone()),
+        Value::List(l) => {
+            let mut arr = Vec::new();
+            for item in l.borrow().iter() {
+                arr.push(val_to_json(item, depth + 1)?);
+            }
+            Ok(serde_json::Value::Array(arr))
         }
-        other => serde_json::Value::String(other.display()),
+        Value::Map(m) => {
+            let b = m.borrow();
+            let mut keys: Vec<&String> = b.keys().collect();
+            keys.sort();
+            let mut obj = serde_json::Map::new();
+            for k in keys {
+                obj.insert(k.clone(), val_to_json(&b[k], depth + 1)?);
+            }
+            Ok(serde_json::Value::Object(obj))
+        }
+        other => Ok(serde_json::Value::String(other.display())),
     }
 }
 
@@ -1179,7 +1197,10 @@ pub fn call_fn(
             let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("json_parse: {}", e))?;
             Ok(json_to_val(&parsed))
         }
-        "json_stringify" => Ok(Value::Str(serde_json::to_string(&val_to_json(args.first().unwrap_or(&Value::Null))).unwrap_or_default())),
+        "json_stringify" => {
+            let jv = val_to_json(args.first().unwrap_or(&Value::Null), 0)?;
+            Ok(Value::Str(serde_json::to_string(&jv).unwrap_or_default()))
+        }
         "exec" => {
             let cmd = args.first().map(|v| v.display()).unwrap_or_default();
             let cmd_args: Vec<String> = match args.get(1) {

@@ -93,6 +93,15 @@ fn collect_exports(file: &str, visited: &mut HashSet<String>, diags: &mut Vec<Va
             }
         }
     }
+    let base_dir = Path::new(file).parent().unwrap_or_else(|| Path::new("."));
+    for (imp_path, _alias, imp_line) in parse_use_aliases(&src) {
+        let resolved = if Path::new(&imp_path).exists() {
+            imp_path.clone()
+        } else {
+            base_dir.join(&imp_path).to_string_lossy().to_string()
+        };
+        let _ = collect_exports(&resolved, visited, diags, imp_line);
+    }
     visited.remove(&norm);
     syms
 }

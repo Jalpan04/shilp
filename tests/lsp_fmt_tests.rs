@@ -33,3 +33,26 @@ fn lsp_resolves_use_as_aliases_and_reports_missing_imports() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lsp_detects_transitive_cycles_and_fmt_handles_crlf_unicode() {
+    let dir = std::path::PathBuf::from("out/_lsp_cycle_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.slp"), "use \"b.slp\" as b\nfn fa():\n    return 1\n").unwrap();
+    fs::write(dir.join("b.slp"), "use \"a.slp\" as a\nfn fb():\n    return 2\n").unwrap();
+    let doc_uri = format!("file:///{}/main.slp", dir.to_string_lossy().replace('\\', "/"));
+    let (diags, _, _) = analyze_with_aliases(&doc_uri, "use \"a.slp\" as a\n");
+    assert!(
+        diags.iter().any(|d| d["message"].as_str().unwrap_or("").contains("Cyclic import")),
+        "expected transitive cyclic import diagnostic, got {diags:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    let crlf_unicode = "let label = \"café — म\"\r\n\r\n\r\nfn f(x):\r\n\tmatch x:\r\n\t\t1=>return 2  \r\n\t\t_=>return 0\r\n";
+    let f1 = format_source(crlf_unicode);
+    let f2 = format_source(&f1);
+    assert_eq!(f1, f2);
+    assert!(!f1.contains('\r'));
+    assert!(f1.contains("café — म"));
+}

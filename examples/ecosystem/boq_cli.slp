@@ -1,15 +1,24 @@
 let raw = fs_read_text("examples/ecosystem/rates.json")
+let lock_raw = fs_read_text("examples/ecosystem/shilp.lock")
+let lock_obj = json_parse(lock_raw)
+let expected_hash = str(lock_obj["entries"][0]["sha256"])
+let actual_hash = sha256(raw)
+if actual_hash != expected_hash:
+    throw("shilp.lock integrity mismatch for rates.json: expected " + expected_hash + " got " + actual_hash)
+
 let rates = json_parse(raw)
 let area_m2 = unit_area_rect(5000, 4000, "mm")
 let vol_m3 = unit_volume_box(5, 4, 0.15, "m")
-let cost_floor = area_m2 * rates["flooring_m2"]
-let cost_conc = vol_m3 * rates["concrete_m3"]
+let cost_floor = area_m2 * num(rates["flooring_m2"])
+let cost_conc = vol_m3 * num(rates["concrete_m3"])
 let total = cost_floor + cost_conc
 
-let report = "BOQ Summary (" + rates["currency"] + ")\n"
+let report = "BOQ Summary (" + str(rates["currency"]) + ")\n"
+report = report + "Verified rates.json sha256: " + actual_hash + "\n"
 report = report + "Flooring m2: " + str(area_m2) + " -> " + str(cost_floor) + "\n"
 report = report + "Concrete m3: " + str(vol_m3) + " -> " + str(cost_conc) + "\n"
 report = report + "Total: " + str(total) + "\n"
 
 fs_write_text("out/ecosystem/boq_report.txt", report)
-print("BOQ_TOTAL", rates["currency"], total)
+print("BOQ_LOCK_OK", true)
+print("BOQ_TOTAL", str(rates["currency"]), total)
